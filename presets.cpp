@@ -532,6 +532,16 @@ void CheckpointPlugin::renamePreset(
 		return;
 	}
 
+    // Move the optional metadata alongside the v1 preset. Missing sidecar is normal.
+    {
+        const auto oldSidecar = DodgeCheckpointStore::SidecarPath(oldPath);
+        const auto newSidecar = DodgeCheckpointStore::SidecarPath(newPath);
+        std::error_code sidecarEc;
+        if (std::filesystem::exists(oldSidecar, sidecarEc) && !sidecarEc) {
+            std::filesystem::rename(oldSidecar, newSidecar, sidecarEc);
+            if (sidecarEc) cvarManager->log("Freeplay Checkpoint: dodge metadata rename failed; old checkpoint data still works");
+        }
+    }
 	// Updating cpt_filename reloads the same preset under its new name.
 	cvarManager->getCvar("cpt_filename").setValue(newFilename);
 	renameCvar.setValue("");
@@ -584,6 +594,11 @@ void CheckpointPlugin::deletePreset(
 		return;
 	}
 
+    // Remove only the companion owned by the deleted preset.
+    {
+        std::error_code sidecarEc;
+        std::filesystem::remove(DodgeCheckpointStore::SidecarPath(getPresetPath(currentFilename)), sidecarEc);
+    }
 	allowDeleteCvar.setValue(false);
 
 	// The cpt_filename callback clears preset-specific rewind state and loads
@@ -675,6 +690,18 @@ void CheckpointPlugin::importPresetFile(
         return;
     }
 
+    // Import optional metadata if supplied; load-time fingerprints will reject
+    // data that does not match the imported original v1 checkpoint bytes.
+    {
+        const auto sourceSidecar = DodgeCheckpointStore::SidecarPath(source);
+        const auto destinationSidecar = DodgeCheckpointStore::SidecarPath(destination);
+        std::error_code sidecarEc;
+        if (std::filesystem::exists(sourceSidecar, sidecarEc) && !sidecarEc) {
+            std::filesystem::copy_file(sourceSidecar, destinationSidecar,
+                std::filesystem::copy_options::none, sidecarEc);
+            if (sidecarEc) cvarManager->log("Freeplay Checkpoint: dodge metadata import failed; v1 preset still works");
+        }
+    }
     /*
      * Select the imported preset.
      *
@@ -714,6 +741,10 @@ void CheckpointPlugin::migrateLegacyPresets() {
 		dataDirectory / DEFAULT_PRESET_FILE_NAME,
 		presetDirectory / DEFAULT_PRESET_FILE_NAME
 	);
+    migrateFileIfNeeded(
+        DodgeCheckpointStore::SidecarPath(dataDirectory / DEFAULT_PRESET_FILE_NAME),
+        DodgeCheckpointStore::SidecarPath(presetDirectory / DEFAULT_PRESET_FILE_NAME)
+    );
 
 	auto filenameCvar = cvarManager->getCvar("cpt_filename");
 
@@ -729,6 +760,10 @@ void CheckpointPlugin::migrateLegacyPresets() {
 				dataDirectory / configuredFilename,
 				presetDirectory / configuredFilename
 			);
+            migrateFileIfNeeded(
+                DodgeCheckpointStore::SidecarPath(dataDirectory / configuredFilename),
+                DodgeCheckpointStore::SidecarPath(presetDirectory / configuredFilename)
+            );
 		}
 	}
 }
@@ -801,6 +836,17 @@ void CheckpointPlugin::clonePreset(
 		cvarManager->log("Freeplay Checkpoint: could not clone preset: " + ec.message());
 		return;
 	}
+    // Clone metadata together with the original v1 checkpoint collection.
+    {
+        const auto sourceSidecar = DodgeCheckpointStore::SidecarPath(sourcePath);
+        const auto destinationSidecar = DodgeCheckpointStore::SidecarPath(destinationPath);
+        std::error_code sidecarEc;
+        if (std::filesystem::exists(sourceSidecar, sidecarEc) && !sidecarEc) {
+            std::filesystem::copy_file(sourceSidecar, destinationSidecar,
+                std::filesystem::copy_options::none, sidecarEc);
+            if (sidecarEc) cvarManager->log("Freeplay Checkpoint: dodge metadata clone failed; v1 preset still works");
+        }
+    }
 	// The clone now exists, so it is safe for the filename callback to load it.
 	cvarManager->getCvar("cpt_filename").setValue(filename);
 	writeSettingsFile();

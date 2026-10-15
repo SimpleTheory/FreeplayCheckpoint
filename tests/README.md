@@ -9,3 +9,7 @@ g++ -std=c++17 -Wall -Wextra -Werror -I. tests/protocol_test.cpp -o protocol_tes
 ```
 
 These tests do not substitute for building and testing the plugin in Rocket League.
+
+```sh
+g++ -std=c++17 -Wall -Wextra -Werror -I. tests/dodge_sidecar_test.cpp -o dodge_sidecar_test && ./dodge_sidecar_test
+```

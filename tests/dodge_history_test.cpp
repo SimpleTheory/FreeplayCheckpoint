@@ -1,0 +1,64 @@
+#include <cassert>
+#include <cmath>
+
+struct Vector { float X=0, Y=0, Z=0; };
+#include "DodgeHistory.h"
+
+struct MockComponentData {
+    bool exists = true;
+    unsigned long active = 0;
+    float time = 0.0f;
+    Vector direction{0,0,0};
+    Vector torque{0,0,0};
+    float airDisableTime = 0.0f;
+};
+struct MockComponent {
+    MockComponentData* data;
+    explicit operator bool() const { return data != nullptr && data->exists; }
+    unsigned long GetbActive() { return data->active; }
+    void SetbActive(unsigned long value) { data->active=value; }
+    float GetActivityTime() { return data->time; }
+    void SetActivityTime(float t) { data->time=t; }
+    Vector GetDodgeDirection() { return data->direction; }
+    void SetDodgeDirection(Vector v) { data->direction=v; }
+    Vector GetDodgeTorque() { return data->torque; }
+    void SetDodgeTorque(Vector v) { data->torque=v; }
+    float GetDodgeDisableTimeRemaining() { return data->airDisableTime; }
+    void SetDodgeDisableTimeRemaining(float t) { data->airDisableTime=t; }
+    // Deliberately no SetActive/Activate2 method: the production helper must
+    // never invoke gameplay activation APIs that could reapply an impulse.
+};
+struct MockCar {
+    MockComponentData *dodge, *air, *flip;
+    explicit operator bool() const { return dodge!=nullptr; }
+    MockComponent GetDodgeComponent() { return {dodge}; }
+    MockComponent GetAirControlComponent() { return {air}; }
+    MockComponent GetFlipComponent() { return {flip}; }
+};
+int main() {
+    const auto empty = DodgeHistory::Capture(MockCar{nullptr,nullptr,nullptr});
+    assert(!empty.valid && !empty.active);
+    assert(!DodgeHistory::Restore(MockCar{nullptr,nullptr,nullptr}, empty));
+    MockComponentData d, air, flip;
+    d.active=1; d.time=0.27f; d.direction={-1,0.4f,0}; d.torque={0,1,1};
+    air.airDisableTime=0.34f;
+    flip.active=1; flip.time=0.09f;
+    MockCar car{&d,&air,&flip};
+    auto saved = DodgeHistory::Capture(car);
+    assert(saved.valid && saved.active && saved.airControlValid && saved.flipComponentValid);
+    assert(std::abs(saved.activityTime-0.27f)<1e-5f);
+    d.active=0; d.time=10.0f; d.direction={0,0,0}; d.torque={0,0,0};
+    air.airDisableTime=0; flip.active=0; flip.time=4.0f;
+    assert(DodgeHistory::Restore(car,saved));
+    assert(d.active==1 && d.time==0.27f && d.direction.X==-1 && d.torque.Z==1);
+    assert(air.airDisableTime==0.34f && flip.active==1 && flip.time==0.09f);
+    // Missing optional components may not be fabricated or dereferenced.
+    MockCar noOptional{&d,nullptr,nullptr};
+    auto basic = DodgeHistory::Capture(noOptional);
+    assert(basic.valid && !basic.airControlValid && !basic.flipComponentValid);
+    assert(DodgeHistory::Restore(noOptional,saved));
+    // Missing dodge component must not be 'restored' from stale history.
+    d.exists=false;
+    assert(!DodgeHistory::Capture(car).valid);
+    assert(!DodgeHistory::Restore(car,saved));
+}

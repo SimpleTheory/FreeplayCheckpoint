@@ -13,7 +13,11 @@
 #include "state.h"
 #include "HistoryRing.h"
 #include "HistoryTimeline.h"
+#include "ResumeFrameSelection.h"
+#include "DodgeHistory.h"
+#include "DodgeCheckpointStore.h"
 #include "OverlayInputProtocol.h"
+#include "FlipAngleBridge.h"
 #include "bakkesmod/wrappers/GameObject/CarWrapper.h"
 #include <chrono>
 #include <cstdint>
@@ -68,6 +72,8 @@ struct RewindState {
 struct HistoryFrame {
     GameState state;
     ControllerInput input{}; // Preserve all available SDK input fields.
+    DodgeHistoryState dodge{}; // Runtime-only active dodge metadata, never serialized.
+    FlipAngleBridge::Sample lastFlipAngle{}; // Last flip as of this physics frame.
     double timestamp = 0.0; // Monotonic recorded-play time (seconds).
     // The input was applied in physicsFrame - 1; this state was read in physicsFrame.
     std::int64_t physicsFrame = -1;
@@ -109,6 +115,7 @@ private:
 	HistoryRing<HistoryFrame> history;
 	GameState latest;
 	std::vector<GameState> checkpoints;
+    std::vector<DodgeHistoryState> checkpointDodge; // Index-aligned with v1 checkpoints.
 	std::vector<bool> locks;
 	size_t curCheckpoint = 0;
 	bool rewindMode = false;
@@ -116,6 +123,8 @@ private:
 	float dodgeExpiration = 0;
 	bool hasQuickCheckpoint = false;
 	GameState quickCheckpoint;
+    DodgeHistoryState quickCheckpointDodge{}; // Session-only quick checkpoint.
+    DodgeHistoryState selectedCheckpointDodge{}; // Metadata for currently loaded state.
 	float lastRecordTime = 0;
 	float lastRewindTime = 0;
 	std::vector<GameState> gameHistory;
@@ -138,6 +147,8 @@ private:
 	bool randomizeLoads = false;
 	bool showBoost = false;
 	bool disableDeleteOnDpadDown = false;
+    bool restoreActiveDodge = false; // Experimental, opt-in; legacy path unchanged by default.
+    bool debugDodgeResume = false;
 
 	void addBind(std::string key, std::string cmd);
 	void removeBind(std::string key, std::string cmd);
@@ -150,6 +161,8 @@ private:
 	void resetDefaultBindKeys(std::vector<std::string> params);
 	GameState applyVariance(GameState& s);
 	bool rewind(ServerWrapper sw);
+    DodgeHistoryState captureDodgeHistory(CarWrapper car);
+    bool restoreDodgeHistory(CarWrapper car, const DodgeHistoryState& state);
 
 	// Presets
 	std::filesystem::path getPresetDirectory();
@@ -189,6 +202,10 @@ private:
     std::size_t historyCursorIndex() const;
     void selectHistoryFrame();
     void clearOverlayInput();
+    void publishFlipAngle(const FlipAngleBridge::Sample& sample);
+    void resetFlipAngle();
+    FlipAngleBridge::Tracker flipAngleTracker;
+    std::string publishedFlipWire;
     PhysicsInputPairing::Pairer<ControllerInput> physicsInputPairer;
     std::uintptr_t trackedCarAddress = 0;
     float lastInputGameTime = -1.0f;
@@ -204,7 +221,7 @@ private:
 	void loadLatestCheckpoint();
 	void loadCurCheckpoint();
 	void loadRandomCheckpoint();
-	void loadGameState(const GameState&);
+	void loadGameState(const GameState&, const DodgeHistoryState* dodge = nullptr);
 	void log(std::string s);
 	void boolvar(std::string name, std::string desc, bool* var);
 	std::unique_ptr<GameState> getReplayGameState();

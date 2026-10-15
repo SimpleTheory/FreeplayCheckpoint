@@ -120,3 +120,8 @@ in the settings pane.
 Feel free to submit feature requests or bugs on Github, or contact me on Discord at NitroP#7674.
 
 **Please read this document fully before contacting me about bugs.  Thank you!**
+
+
+## Experimental active-dodge checkpoint persistence
+
+This fork supports optional active-dodge continuation from recorded history and **newly saved checkpoints** when `cpt_restore_active_dodge 1` is set. It stores extra dodge data in a versioned `*.dodge` companion file next to the original, fully compatible `*.data` file. Old checkpoint files and `cpv1` clipboard data load normally, without dodge metadata. For setup, exact behavior, sharing both files, and validation, see [DODGE_CHECKPOINT_COMPATIBILITY.md](DODGE_CHECKPOINT_COMPATIBILITY.md).

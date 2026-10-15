@@ -17,6 +17,9 @@
 #include "bakkesmod/wrappers/GameObject/CarComponent/BoostWrapper.h"
 #include "bakkesmod/wrappers/GameObject/CarWrapper.h"
 #include "bakkesmod/wrappers/GameObject/BallWrapper.h"
+#include "bakkesmod/wrappers/GameObject/CarComponent/DodgeComponentWrapper.h"
+#include "bakkesmod/wrappers/GameObject/CarComponent/AirControlComponentWrapper.h"
+#include "bakkesmod/wrappers/GameObject/CarComponent/FlipCarComponentWrapper.h"
 
 #include "bakkesmod/wrappers/ArrayWrapper.h"
 
@@ -117,6 +120,11 @@ void CheckpointPlugin::onLoad()
 	boolvar("cpt_disable_training", "If set, disable in custom training", &disableTraining);
 	boolvar("cpt_disable_workshop", "If set, disable in workshop", &disableWorkshop);
 	boolvar("cpt_show_boost", "If set, show player boost usage while rewinding", &showBoost);
+    boolvar("cpt_restore_active_dodge",
+        "EXPERIMENT: resume at nearest recorded physics frame and restore active dodge component (0=legacy)",
+        &restoreActiveDodge);
+    boolvar("cpt_dodge_restore_debug",
+        "EXPERIMENT: log dodge/velocity values at enhanced resume", &debugDodgeResume);
 
 	// Migration from cpt_next_prev_when_frozen to split variables.
 	if (ignorePNNotFrozen) {
@@ -139,6 +147,11 @@ void CheckpointPlugin::onLoad()
     // A consumer must ignore the payload unless cpt_overlay_history_active is 1.
     cvarManager->registerCvar("cpt_overlay_history_active", "0", "Historical input playback is active", false);
     cvarManager->registerCvar("cpt_overlay_history_input", "", "Current OI1 historical input sample", false);
+    // Optional last-flip bridge. Angle is atan2(Y,X) of SDK DodgeDirection,
+    // measured in degrees (-180..180). Valid=0 means no known flip, NOT 0 deg.
+    cvarManager->registerCvar("cpt_overlay_last_flip_valid", "0", "A flip direction has been recorded", false);
+    cvarManager->registerCvar("cpt_overlay_last_flip_angle", "0", "Last dodge direction angle (degrees, SDK XY basis)", false);
+    cvarManager->registerCvar("cpt_overlay_last_flip", "FA1,0,0.0000,0.0000,0.0000,0", "Versioned last-flip data: FA1,valid,degrees,x,y,active", false);
     boolvar("cpt_history_profile", "Log capture cost, sample rate and history duration every 600 samples", &profileHistory);
 
 	presetFileDialog.SetTitle("Import Freeplay Checkpoint Preset");
@@ -150,6 +163,7 @@ void CheckpointPlugin::onLoad()
     snapshotIntervalCV.addOnValueChanged([this](std::string old, CVarWrapper now) {
         snapshotInterval = now.getIntValue() == 0 ? 0.0f : now.getIntValue() / 100.0f;
         history.clear();
+        resetFlipAngle();
         // Capacity includes headroom; elapsed timestamps enforce the history window.
         history.setCapacity(static_cast<std::size_t>(historyTime) * 144 + 4);
         lastRecordTime = 0.0f;
@@ -406,6 +420,7 @@ void CheckpointPlugin::pasteShot(std::vector<std::string> command) {
 		return;
 	}
 	quickCheckpoint = GameState(input.substr(4, input.size() - 5));
+    quickCheckpointDodge = {}; // cpv1 clipboard has no component metadata.
 	loadGameState(quickCheckpoint);
 	hasQuickCheckpoint = true;
 	rewindState.justLoadedQuickCheckpoint = true;
@@ -424,6 +439,7 @@ void CheckpointPlugin::freezeBallUnfreezeCar(std::vector<std::string> command) {
 		latest.car = history.back().state.car;
 		latest.apply(gameWrapper, showBoost);
 		quickCheckpoint = latest;
+        quickCheckpointDodge = {}; // Combined frozen-ball frame is not one recorded physics sample.
 		hasQuickCheckpoint = true;
 		return;
 	}
@@ -442,6 +458,7 @@ void CheckpointPlugin::mirrorState(std::vector<std::string> command) {
 	rewindState.atCheckpoint = false;
 	hasQuickCheckpoint = true;
 	quickCheckpoint = latest.mirror();
+    quickCheckpointDodge = {}; // Mirroring a dodge needs a validated direction/torque transform.
 	loadLatestCheckpoint();
 }
 
@@ -451,6 +468,7 @@ void CheckpointPlugin::deleteAllCheckpoints(std::vector<std::string> command) {
 	}
 	cvarManager->getCvar("cpt_allow_delete_all").setValue("0");
 	checkpoints.resize(0);
+    checkpointDodge.clear();
 	locks.resize(0);
 	curCheckpoint = 0;
 	saveCheckpointFile();
@@ -525,6 +543,7 @@ void CheckpointPlugin::doCheckpoint(std::vector<std::string> command) {
 			}
 			cvarManager->log("adding checkpoint " + std::to_string(checkpoints.size() + 1));
 			checkpoints.push_back(*gs);
+            checkpointDodge.emplace_back(); // Replays provide no live dodge component.
 			saveCheckpointFile();
 			return;
 		}
@@ -562,6 +581,8 @@ void CheckpointPlugin::doCheckpoint(std::vector<std::string> command) {
 			rewindState.deleting = false;
 			log("at cpt; removing: " + std::to_string(curCheckpoint + 1));
 			checkpoints.erase(checkpoints.begin() + curCheckpoint);
+            if (curCheckpoint < checkpointDodge.size())
+                checkpointDodge.erase(checkpointDodge.begin() + curCheckpoint);
 			if (locks.size() > curCheckpoint) {
 				locks.erase(locks.begin() + curCheckpoint);
 			}
@@ -573,11 +594,34 @@ void CheckpointPlugin::doCheckpoint(std::vector<std::string> command) {
 		}
 		// Add a new checkpoint here.
 		log("adding checkpoint " + std::to_string(checkpoints.size() + 1));
-		curCheckpoint = checkpoints.size();
-		checkpoints.push_back(latest);
-		saveCheckpointFile();
-		loadGameState(latest);
-		rewindState.atCheckpoint = true;
+        curCheckpoint = checkpoints.size();
+        GameState saved = latest;
+        DodgeHistoryState savedDodge{};
+        // A persisted dodge must correspond to the EXACT stored physics state,
+        // not the interpolated rewind preview (which may blend velocities).
+        if (restoreActiveDodge && rewindState.justLoadedQuickCheckpoint &&
+            quickCheckpointDodge.valid) {
+            // Saving a quick checkpoint preserves its already matched dodge state.
+            saved = quickCheckpoint;
+            savedDodge = quickCheckpointDodge;
+        } else if (restoreActiveDodge && !history.empty() &&
+            ResumeFrameSelection::Eligible(rewindState.atCheckpoint,
+                rewindState.justLoadedQuickCheckpoint,
+                rewindState.justDeletedCheckpoint, rewindState.deleting)) {
+            const double target = std::clamp(
+                history.back().timestamp + static_cast<double>(rewindState.virtualTimeOffset),
+                history.front().timestamp, history.back().timestamp);
+            const auto i = ResumeFrameSelection::NearestIndex(history, target);
+            if (history[i].dodge.valid) {
+                saved = history[i].state;
+                savedDodge = history[i].dodge;
+            }
+        }
+        checkpoints.push_back(saved);
+        checkpointDodge.push_back(savedDodge);
+        saveCheckpointFile();
+        loadGameState(saved, savedDodge.valid ? &savedDodge : nullptr);
+        rewindState.atCheckpoint = true;
 	}
 }
 
@@ -593,12 +637,13 @@ void CheckpointPlugin::registerVarianceCVars() {
 
 void CheckpointPlugin::onUnload() {
     clearOverlayInput();
+    resetFlipAngle();
 }
 
 void CheckpointPlugin::loadLatestCheckpoint() {
 	if (hasQuickCheckpoint) {
 		log("loading quick checkpoint");
-		loadGameState(quickCheckpoint);
+		loadGameState(quickCheckpoint, quickCheckpointDodge.valid ? &quickCheckpointDodge : nullptr);
 		hasQuickCheckpoint = true;
 		rewindState.justLoadedQuickCheckpoint = true;
 		return;
@@ -623,16 +668,22 @@ void CheckpointPlugin::loadRandomCheckpoint() {
 }
 
 void CheckpointPlugin::loadCurCheckpoint() {
-	auto checkpoint = checkpoints.at(curCheckpoint);
-	if (mirrorLoads && rand() % 2 == 0) {
-		checkpoint = checkpoint.mirror();
-	}
-	loadGameState(checkpoint);
+    auto checkpoint = checkpoints.at(curCheckpoint);
+    bool mirrored = mirrorLoads && rand() % 2 == 0;
+    if (mirrored) checkpoint = checkpoint.mirror();
+    // Never apply unmirrored dodge direction/torque to a mirrored checkpoint.
+    const DodgeHistoryState* dodge = !mirrored && curCheckpoint < checkpointDodge.size() &&
+        checkpointDodge[curCheckpoint].valid ? &checkpointDodge[curCheckpoint] : nullptr;
+    loadGameState(checkpoint, dodge);
 	rewindState.atCheckpoint = true;
 }
 
-void CheckpointPlugin::loadGameState(const GameState& state) {
+void CheckpointPlugin::loadGameState(const GameState& state, const DodgeHistoryState* dodge) {
 	latest = state;
+    selectedCheckpointDodge = dodge ? *dodge : DodgeHistoryState{};
+    // A v1 checkpoint cannot tell us the most recent flip. An active v2-sidecar
+    // dodge can supply its angle; invalid data is published as invalid.
+    publishFlipAngle(FlipAngleBridge::FromActiveDodge(selectedCheckpointDodge));
 	ServerWrapper sw = gameWrapper->GetGameEventAsServer();
 	if (cvarManager->getCvar("sv_soccar_enablegoal").getBoolValue()) {
 		sw.PlayerResetTraining(); // In case a goal was just scored, there may be no ball.
@@ -652,10 +703,11 @@ void CheckpointPlugin::loadGameState(const GameState& state) {
 
 void CheckpointPlugin::OnPreAsync(std::string funcName)
 {
-	if (!gameWrapper->IsInFreeplay() && !gameWrapper->IsInCustomTraining()) {
+    if (!gameWrapper->IsInFreeplay() && !gameWrapper->IsInCustomTraining()) {
         clearOverlayInput();
-		return;
-	}
+        resetFlipAngle();
+        return;
+    }
 	ServerWrapper sw = gameWrapper->GetGameEventAsServer();
 	if (sw.GetBall().IsNull() || sw.GetGameCar().IsNull()) {
         clearOverlayInput();
@@ -703,12 +755,14 @@ void CheckpointPlugin::OnVehicleInput(CarWrapper car, void* params)
     if (trackedCarAddress != 0 && trackedCarAddress != car.memory_address) {
         physicsInputPairer.reset();
         history.clear(); // New car's physics state cannot be interpolated with the old car.
+        resetFlipAngle();
         lastRecordTime = 0.0f;
         clearOverlayInput();
     }
     if (lastInputGameTime >= 0.0f && gameTime < lastInputGameTime) {
         physicsInputPairer.reset();
         history.clear(); // Reset/restarted simulation clock.
+        resetFlipAngle();
         lastRecordTime = 0.0f;
         clearOverlayInput();
     }
@@ -721,6 +775,7 @@ void CheckpointPlugin::OnVehicleInput(CarWrapper car, void* params)
         ++skippedPhysicsFrames; // Do not invent the input for a missing step.
     } else if (outcome.kind == PhysicsInputPairing::Kind::Reset) {
         history.clear();
+        resetFlipAngle();
         lastRecordTime = 0.0f;
         clearOverlayInput();
     } else if (outcome.kind == PhysicsInputPairing::Kind::Matched) {
@@ -728,6 +783,14 @@ void CheckpointPlugin::OnVehicleInput(CarWrapper car, void* params)
         // was supplied for the immediately preceding physics frame.
         record(sw, outcome.input, physicsFrame);
     }
+}
+
+// Use the same tested capture/restore helpers as the portable mock-SDK tests.
+DodgeHistoryState CheckpointPlugin::captureDodgeHistory(CarWrapper car) {
+    return DodgeHistory::Capture(car);
+}
+bool CheckpointPlugin::restoreDodgeHistory(CarWrapper car, const DodgeHistoryState& state) {
+    return DodgeHistory::Restore(car, state);
 }
 
 // Returns true if we need to apply the state again.
@@ -758,7 +821,65 @@ bool CheckpointPlugin::rewind(ServerWrapper sw) {
         if ((buttonsDown > rewindState.buttonsDown && currentTime - lastRecordTime > .1f) ||
             currentTime - lastRecordTime > .5f) {
             log("resuming...");
+            // In legacy mode this branch remains behaviorally unchanged.
+            // Enhanced mode uses one actual recorded physics frame, rather
+            // than an interpolated position/velocity/dodge component.
+            bool exactHistoryFrame = false;
+            std::size_t resumeIndex = 0;
+            DodgeHistoryState resumeDodge{};
+            if (restoreActiveDodge) {
+                if (rewindState.atCheckpoint || rewindState.justLoadedQuickCheckpoint) {
+                    // Old .data / cpv1 presets have no metadata: remain fully legacy.
+                    resumeDodge = rewindState.justLoadedQuickCheckpoint
+                        ? quickCheckpointDodge : selectedCheckpointDodge;
+                } else if (ResumeFrameSelection::Eligible(
+                               rewindState.atCheckpoint, rewindState.justLoadedQuickCheckpoint,
+                               rewindState.justDeletedCheckpoint, rewindState.deleting) &&
+                           !history.empty()) {
+                    const double target = std::clamp(
+                        history.back().timestamp + static_cast<double>(rewindState.virtualTimeOffset),
+                        history.front().timestamp, history.back().timestamp);
+                    resumeIndex = ResumeFrameSelection::NearestIndex(history, target);
+                    if (history[resumeIndex].dodge.valid) {
+                        latest = history[resumeIndex].state;
+                        resumeDodge = history[resumeIndex].dodge;
+                        exactHistoryFrame = true;
+                    }
+                }
+            }
+            const bool enhanced = ResumeFrameSelection::ShouldEnhance(restoreActiveDodge, resumeDodge.valid);
+            // Adopt the last flip at the exact point we are resuming, not a
+            // later flip recorded before rewind. Does not modify physical state.
+            if (rewindState.atCheckpoint || rewindState.justLoadedQuickCheckpoint) {
+                const DodgeHistoryState& saved = rewindState.justLoadedQuickCheckpoint
+                    ? quickCheckpointDodge : selectedCheckpointDodge;
+                flipAngleTracker.adopt(FlipAngleBridge::FromActiveDodge(saved));
+            } else if (!history.empty()) {
+                const std::size_t i = exactHistoryFrame ? resumeIndex : historyCursorIndex();
+                flipAngleTracker.adopt(history[i].lastFlipAngle);
+            }
             setFrozen(false, false); // Also invalidates the optional overlay playback feed.
+            publishFlipAngle(flipAngleTracker.last());
+            if (enhanced) {
+                // Apply the authoritative full physical state once at resume.
+                // No additional state apply is performed for old checkpoints.
+                applyVariance(latest).apply(gameWrapper, showBoost);
+                auto liveCar = sw.GetGameCar();
+                const bool appliedDodge = restoreDodgeHistory(liveCar, resumeDodge);
+                if (debugDodgeResume && liveCar) {
+                    const Vector expected = latest.car.actorState.angVelocity;
+                    const Vector actual = liveCar.GetAngularVelocity();
+                    cvarManager->log(
+                        "[DodgeResume] exact=" + std::to_string(exactHistoryFrame) +
+                        " component=" + std::to_string(appliedDodge) +
+                        " active=" + std::to_string(resumeDodge.active) +
+                        " time=" + std::to_string(resumeDodge.activityTime) +
+                        " expectedAngVel=(" + std::to_string(expected.X) + "," +
+                        std::to_string(expected.Y) + "," + std::to_string(expected.Z) + ")" +
+                        " readbackAngVel=(" + std::to_string(actual.X) + "," +
+                        std::to_string(actual.Y) + "," + std::to_string(actual.Z) + ")");
+                }
+            }
             lastRecordTime = currentTime; // Exclude the frozen duration from recorded time.
             dodgeExpiration = (latest.car.hasDodge && latest.car.lastJumped != -1)
                 ? currentTime + MAX_DODGE_TIME - latest.car.lastJumped : 0.0f;
@@ -766,9 +887,12 @@ bool CheckpointPlugin::rewind(ServerWrapper sw) {
                 log("quick checkpoint taken");
                 hasQuickCheckpoint = true;
                 quickCheckpoint = latest;
+                quickCheckpointDodge = enhanced ? resumeDodge : DodgeHistoryState{};
                 if (deleteFutureHistory) {
-                    // Preserve the recorded frame at/before the displayed rewind cursor.
-                    history.truncate(historyCursorIndex() + 1);
+                    // Enhanced mode can select the next sample when closer;
+                    // retain its exact physics state if used for resume.
+                    history.truncate(exactHistoryFrame ? resumeIndex + 1 :
+                        historyCursorIndex() + 1);
                 }
             }
             return false;
@@ -813,6 +937,23 @@ std::size_t CheckpointPlugin::historyCursorIndex() const {
     return HistoryTimeline::IndexAt(history, target);
 }
 
+void CheckpointPlugin::publishFlipAngle(const FlipAngleBridge::Sample& sample) {
+    const std::string wire = FlipAngleBridge::Encode(sample);
+    if (wire == publishedFlipWire) return;
+    publishedFlipWire = wire;
+    auto valid = cvarManager->getCvar("cpt_overlay_last_flip_valid");
+    auto degrees = cvarManager->getCvar("cpt_overlay_last_flip_angle");
+    auto payload = cvarManager->getCvar("cpt_overlay_last_flip");
+    if (!valid.IsNull()) valid.setValue(sample.valid ? 1 : 0);
+    if (!degrees.IsNull()) degrees.setValue(sample.valid ? sample.degrees : 0.0f);
+    if (!payload.IsNull()) payload.setValue(wire);
+}
+
+void CheckpointPlugin::resetFlipAngle() {
+    flipAngleTracker.reset();
+    publishFlipAngle({});
+}
+
 void CheckpointPlugin::clearOverlayInput() {
     publishedIndex = static_cast<std::size_t>(-1);
     auto active = cvarManager->getCvar("cpt_overlay_history_active");
@@ -842,6 +983,9 @@ void CheckpointPlugin::selectHistoryFrame() {
     } else {
         latest = history[current].state;
     }
+    // The cached last flip belongs to the selected historical frame, so
+    // scrubbing backward past a flip removes it and forward restores it.
+    publishFlipAngle(history[current].lastFlipAngle);
     // Digital button events are sampled; never interpolate jump/boost/etc.
     auto active = cvarManager->getCvar("cpt_overlay_history_active");
     auto payload = cvarManager->getCvar("cpt_overlay_history_input");
@@ -860,6 +1004,7 @@ void CheckpointPlugin::record(ServerWrapper sw, const ControllerInput& appliedIn
     if (elapsed < 0.0f) {
         // A restarted server clock cannot share the previous recording timeline.
         history.clear();
+        resetFlipAngle();
         clearOverlayInput();
         lastRecordTime = currentTime;
         elapsed = 0.0f;
@@ -922,6 +1067,9 @@ void CheckpointPlugin::record(ServerWrapper sw, const ControllerInput& appliedIn
         ? GameState(gameWrapper)
         : GameState(gameWrapper, MAX_DODGE_TIME - currentTime + dodgeExpiration);
     frame.input = appliedInput;
+    frame.dodge = captureDodgeHistory(sw.GetGameCar());
+    frame.lastFlipAngle = flipAngleTracker.observe(frame.dodge);
+    publishFlipAngle(frame.lastFlipAngle);
     frame.physicsFrame = resultPhysicsFrame;
     frame.timestamp = history.empty() ? 0.0 : history.back().timestamp + elapsed;
     history.push_back(std::move(frame));
@@ -1031,6 +1179,7 @@ void CheckpointPlugin::Render(CanvasWrapper canvas) {
 
 void CheckpointPlugin::loadCheckpointFile() {
 	checkpoints.clear();
+    checkpointDodge.clear();
 	locks.clear();
 	auto path = getCurrentPresetPath();
 	std::error_code ec;
@@ -1077,7 +1226,11 @@ void CheckpointPlugin::loadCheckpointFile() {
 		locks.push_back(locked);
 	}
 
-	in.close();
+    in.close();
+    if (!DodgeCheckpointStore::Load(path, checkpoints, checkpointDodge)) {
+        checkpointDodge.assign(checkpoints.size(), {});
+        // Missing files are expected for old presets, no warning needed.
+    }
 }
 
 void CheckpointPlugin::saveCheckpointFile() {
@@ -1098,5 +1251,11 @@ void CheckpointPlugin::saveCheckpointFile() {
 	for (bool l : locks) {
 		writePOD(out, l);
 	}
-	out.close();
+    out.close();
+    if (!out) {
+        cvarManager->log("Freeplay Checkpoint: failed to finish writing the v1 preset");
+        return;
+    }
+    if (!DodgeCheckpointStore::Save(getCurrentPresetPath(), checkpoints, checkpointDodge))
+        cvarManager->log("Freeplay Checkpoint: dodge sidecar could not be written; v1 preset remains usable");
 }

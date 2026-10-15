@@ -77,6 +77,16 @@
     <ClInclude Include="HistoryTimeline.h">
       <Filter>Header Files</Filter>
     </ClInclude>
+    <ClInclude Include="DodgeCheckpointStore.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="DodgeHistory.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="ResumeFrameSelection.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="FlipAngleBridge.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
     <ClInclude Include="OverlayInputProtocol.h">
       <Filter>Header Files</Filter>
     </ClInclude>
