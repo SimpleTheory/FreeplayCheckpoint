@@ -1,0 +1,2 @@
+1. Implement proper dodge state when saving, and loading checkpoints, but keep the plugin backwards compatible
+2. Reduce jank from physics in rewind without messing anything else up
