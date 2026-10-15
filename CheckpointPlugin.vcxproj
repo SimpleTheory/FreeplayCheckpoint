@@ -130,6 +130,10 @@
     <ClInclude Include="pch.h" />
     <ClInclude Include="CheckpointPlugin.h" />
     <ClInclude Include="state.h" />
+    <ClInclude Include="HistoryRing.h" />
+    <ClInclude Include="PhysicsInputPairing.h" />
+    <ClInclude Include="HistoryTimeline.h" />
+    <ClInclude Include="OverlayInputProtocol.h" />
     <ClInclude Include="version.h" />
     <ClInclude Include="IMGUI\imfilebrowser.h" />
   </ItemGroup>

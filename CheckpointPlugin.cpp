@@ -8,6 +8,10 @@
 
 #include "pch.h"
 #include "CheckpointPlugin.h"
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <utility>
 
 #include "bakkesmod/wrappers/GameEvent/TutorialWrapper.h"
 #include "bakkesmod/wrappers/GameObject/CarComponent/BoostWrapper.h"
@@ -25,9 +29,9 @@ BAKKESMOD_PLUGIN(CheckpointPlugin, "Freeplay Checkpoint", plugin_version, PLUGIN
 std::shared_ptr<CVarManagerWrapper> _globalCvarManager;
 
 // Controlled by cvars.
-float snapshotInterval = 0.010f; //time (s) between updates
+float snapshotInterval = 0.0f; // 0 = every physics tick; >0 = optional time-based decimation
 int historyTime = 30; // length of history (s)
-int maxHistory = int(historyTime / snapshotInterval); // length of history (GameStates)
+// History is limited by actual elapsed recording time, not a presumed sample count.
 
 void CheckpointPlugin::log(std::string s) {
 	if (debug) {
@@ -86,8 +90,14 @@ std::unique_ptr<GameState> CheckpointPlugin::getReplayGameState() {
 void CheckpointPlugin::setFrozen(bool car, bool ball) {
 	rewindMode = car;
 	freezeBall = ball;
+    // No input from before a freeze/unfreeze transition may be matched with
+    // a state observed after that transition.
+    physicsInputPairer.reset();
+    trackedCarAddress = 0;
+    lastInputGameTime = -1.0f;
 	cvarManager->getCvar("cpt_car_frozen").setValue(car);
 	cvarManager->getCvar("cpt_ball_frozen").setValue(ball);
+    if (!car) clearOverlayInput();
 }
 
 void CheckpointPlugin::onLoad()
@@ -125,30 +135,46 @@ void CheckpointPlugin::onLoad()
 	cvarManager->registerCvar("cpt_car_frozen", "0", "Set when the car is frozen; read-only", false, true, 0, true, 1, false);
 	cvarManager->registerCvar("cpt_ball_frozen", "0", "Set when the ball is frozen; read-only", false, true, 0, true, 1, false);
 
+    // Optional, read-only-by-convention interface for a separate controller overlay.
+    // A consumer must ignore the payload unless cpt_overlay_history_active is 1.
+    cvarManager->registerCvar("cpt_overlay_history_active", "0", "Historical input playback is active", false);
+    cvarManager->registerCvar("cpt_overlay_history_input", "", "Current OI1 historical input sample", false);
+    boolvar("cpt_history_profile", "Log capture cost, sample rate and history duration every 600 samples", &profileHistory);
+
 	presetFileDialog.SetTitle("Import Freeplay Checkpoint Preset");
 	presetFileDialog.SetAcceptableFileTypes("data");
 
 	auto snapshotIntervalCV = cvarManager->registerCvar(
-		"cpt_snapshot_interval", "1", "Collect a snapshot every <n> milliseconds; changing deletes history", true, true, 1, true, 10, true);
-	snapshotIntervalCV.addOnValueChanged([this](std::string old, CVarWrapper now) {
-		snapshotInterval = now.getIntValue()/100.0f;
-		maxHistory = int(historyTime / snapshotInterval);
-		history.resize(0);
-		setFrozen(false, false);
-		dodgeExpiration = 0.0;
-	});
-	snapshotIntervalCV.notify();
+        "cpt_snapshot_interval", "0", "0 = every physics tick (~120 Hz); 1..10 = 10..100 ms. Changing clears history",
+        true, true, 0, true, 10, true);
+    snapshotIntervalCV.addOnValueChanged([this](std::string old, CVarWrapper now) {
+        snapshotInterval = now.getIntValue() == 0 ? 0.0f : now.getIntValue() / 100.0f;
+        history.clear();
+        // Capacity includes headroom; elapsed timestamps enforce the history window.
+        history.setCapacity(static_cast<std::size_t>(historyTime) * 144 + 4);
+        lastRecordTime = 0.0f;
+        physicsInputPairer.reset();
+        trackedCarAddress = 0;
+        lastInputGameTime = -1.0f;
+        clearOverlayInput();
+        setFrozen(false, false);
+        dodgeExpiration = 0.0f;
+    });
+    snapshotIntervalCV.notify();
 
-	auto historyLenCV = cvarManager->registerCvar(
-		"cpt_history_length", "30", "Save history for <n> seconds", true, true, 10, true, 120, true);
-	historyLenCV.addOnValueChanged([this](std::string old, CVarWrapper now) {
-		historyTime = now.getIntValue();
-		maxHistory = int(historyTime / snapshotInterval);
-		if (history.size() > maxHistory) {
-			history.erase(history.begin(), history.begin() + history.size() - maxHistory);
-		}
-	});
-	historyLenCV.notify();
+    auto historyLenCV = cvarManager->registerCvar(
+        "cpt_history_length", "30", "Save history for <n> seconds", true, true, 10, true, 120, true);
+    historyLenCV.addOnValueChanged([this](std::string old, CVarWrapper now) {
+        historyTime = now.getIntValue();
+        history.setCapacity(static_cast<std::size_t>(historyTime) * 144 + 4);
+        if (!history.empty()) {
+            const double cutoff = history.back().timestamp - historyTime;
+            while (history.size() > 1 && history.front().timestamp < cutoff)
+                history.pop_front();
+        }
+        clearOverlayInput();
+    });
+    historyLenCV.notify();
 
 	cvarManager->registerCvar("cpt_new_preset_name", "", "Name for a new Freeplay Checkpoint preset");
 	cvarManager->registerCvar("cpt_rename_preset_name", "", "New name for the active checkpoint preset");
@@ -186,7 +212,6 @@ void CheckpointPlugin::onLoad()
 		rewindState.deleting = false;
 		loadCheckpointFile();
 	});
-	snapshotIntervalCV.notify();
 
 	auto resetDelayCV = cvarManager->registerCvar(
 		"cpt_load_after_reset", "0", "Load last checkpoint on reset if loaded within last N seconds", true, true, 0, false, 0, true);
@@ -198,9 +223,20 @@ void CheckpointPlugin::onLoad()
 
 	loadCheckpointFile();
 
-	// Continually call OnPreAsync.
+    // PlayerMove may run at render/input cadence: retain it for high-rate rewind
+    // controls, but never use it for recording physics states.
 	gameWrapper->HookEvent("Function PlayerController_TA.Driving.PlayerMove",
 		bind(&CheckpointPlugin::OnPreAsync, this, _1));
+
+    // The POST hook sees the applied vehicle input (including modifications
+    // made inside SetVehicleInput). The diagnostic showed PRE and POST observe
+    // the same physics state; the next invocation observes the result.
+    // Filter to the local car because this event fires once per car per tick.
+    gameWrapper->HookEventWithCallerPost<CarWrapper>(
+        "Function TAGame.Car_TA.SetVehicleInput",
+        [this](CarWrapper car, void* params, std::string) {
+            OnVehicleInput(car, params);
+        });
 
 	// Disable rewind mode if the user resets freeplay.
 	// Or load latest checkpoint if within N seconds.
@@ -236,8 +272,9 @@ void CheckpointPlugin::onLoad()
 		if (!enabled() || history.size() == 0 || rewindMode || gameWrapper->IsInReplay()) {
 			return;
 		}
-		latest = history.back();
+		latest = history.back().state;
 		loadGameState(latest);
+        selectHistoryFrame();
 	}, "Activates rewind mode", PERMISSION_ALL);
 
 	// If in play mode, load the latest checkpoint / quick checkpoint.
@@ -384,7 +421,7 @@ void CheckpointPlugin::freezeBallUnfreezeCar(std::vector<std::string> command) {
 	}
 	if (freezeBall) {
 		setFrozen(false, false);
-		latest.car = history.back().car;
+		latest.car = history.back().state.car;
 		latest.apply(gameWrapper, showBoost);
 		quickCheckpoint = latest;
 		hasQuickCheckpoint = true;
@@ -393,7 +430,7 @@ void CheckpointPlugin::freezeBallUnfreezeCar(std::vector<std::string> command) {
 	if (ignoreFreezeBall) {
 		return;
 	}
-	latest = history.back();
+	latest = history.back().state;
 	latest.apply(gameWrapper, false);
 	setFrozen(false, true);
 }
@@ -555,6 +592,7 @@ void CheckpointPlugin::registerVarianceCVars() {
 }
 
 void CheckpointPlugin::onUnload() {
+    clearOverlayInput();
 }
 
 void CheckpointPlugin::loadLatestCheckpoint() {
@@ -615,10 +653,12 @@ void CheckpointPlugin::loadGameState(const GameState& state) {
 void CheckpointPlugin::OnPreAsync(std::string funcName)
 {
 	if (!gameWrapper->IsInFreeplay() && !gameWrapper->IsInCustomTraining()) {
+        clearOverlayInput();
 		return;
 	}
 	ServerWrapper sw = gameWrapper->GetGameEventAsServer();
 	if (sw.GetBall().IsNull() || sw.GetGameCar().IsNull()) {
+        clearOverlayInput();
 		return;
 	}
 
@@ -626,100 +666,206 @@ void CheckpointPlugin::OnPreAsync(std::string funcName)
 		if (rewind(sw)) {
 			applyVariance(latest).apply(gameWrapper, showBoost);
 		}
-	} else {
-		record(sw);
-	}
+    }
+}
+
+// Called at the physics rate, independently of PlayerMove and rendering.
+// The input supplied during frame N produces the state visible at frame N+1.
+void CheckpointPlugin::OnVehicleInput(CarWrapper car, void* params)
+{
+    if (!car || params == nullptr || rewindMode ||
+        (!gameWrapper->IsInFreeplay() && !gameWrapper->IsInCustomTraining()) ||
+        gameWrapper->IsPaused()) {
+        physicsInputPairer.reset();
+        trackedCarAddress = 0;
+        lastInputGameTime = -1.0f;
+        return;
+    }
+
+    ServerWrapper sw = gameWrapper->GetGameEventAsServer();
+    const CarWrapper localCar = sw.GetGameCar();
+    if (!localCar || localCar.memory_address != car.memory_address) {
+        // Do not disturb the local player's pending pair for other cars.
+        return;
+    }
+    if (sw.GetBall().IsNull()) {
+        physicsInputPairer.reset();
+        return;
+    }
+    auto engine = gameWrapper->GetEngine();
+    if (!engine) {
+        physicsInputPairer.reset();
+        return;
+    }
+
+    const float gameTime = sw.GetSecondsElapsed();
+    const auto physicsFrame = static_cast<std::int64_t>(engine.GetPhysicsFrame());
+    if (trackedCarAddress != 0 && trackedCarAddress != car.memory_address) {
+        physicsInputPairer.reset();
+        history.clear(); // New car's physics state cannot be interpolated with the old car.
+        lastRecordTime = 0.0f;
+        clearOverlayInput();
+    }
+    if (lastInputGameTime >= 0.0f && gameTime < lastInputGameTime) {
+        physicsInputPairer.reset();
+        history.clear(); // Reset/restarted simulation clock.
+        lastRecordTime = 0.0f;
+        clearOverlayInput();
+    }
+    trackedCarAddress = car.memory_address;
+    lastInputGameTime = gameTime;
+
+    const auto outcome = physicsInputPairer.observe(
+        physicsFrame, *static_cast<const ControllerInput*>(params));
+    if (outcome.kind == PhysicsInputPairing::Kind::Gap) {
+        ++skippedPhysicsFrames; // Do not invent the input for a missing step.
+    } else if (outcome.kind == PhysicsInputPairing::Kind::Reset) {
+        history.clear();
+        lastRecordTime = 0.0f;
+        clearOverlayInput();
+    } else if (outcome.kind == PhysicsInputPairing::Kind::Matched) {
+        // The observed state belongs to this physics frame; the matched input
+        // was supplied for the immediately preceding physics frame.
+        record(sw, outcome.input, physicsFrame);
+    }
 }
 
 // Returns true if we need to apply the state again.
 bool CheckpointPlugin::rewind(ServerWrapper sw) {
-	ControllerInput ci = sw.GetCars().Get(0).GetInput();
+    if (history.empty()) {
+        clearOverlayInput();
+        return false;
+    }
+    const ControllerInput ci = sw.GetGameCar().GetInput();
+    const float currentTime = sw.GetSecondsElapsed();
+    const float elapsed = std::min(currentTime - lastRewindTime, 0.03f);
+    if (elapsed < 0.0f) {
+        lastRewindTime = currentTime;
+        return false;
+    }
+    // PlayerMove is independent of the 120 Hz physics recorder; no 10 ms throttle.
+    lastRewindTime = currentTime;
+    const int buttonsDown = (abs(ci.Throttle) > 0.1f ? 0x01 : 0) |
+        (abs(ci.Roll) > 0.1f ? 0x02 : 0) |
+        (ci.Handbrake ? 0x04 : 0) |
+        (ci.Jump ? 0x08 : 0) |
+        (ci.ActivateBoost ? 0x10 : 0) |
+        (ci.HoldingBoost ? 0x20 : 0) |
+        ((rewindState.atCheckpoint || rewindState.justLoadedQuickCheckpoint) && abs(ci.Steer) >= .05f ? 0x40 : 0) |
+        ((rewindState.atCheckpoint || rewindState.justLoadedQuickCheckpoint || abs(ci.Pitch) >= .7f) && abs(ci.Pitch) >= .05f ? 0x80 : 0);
 
-	float currentTime = sw.GetSecondsElapsed();
-	float elapsed = std::min(currentTime - lastRewindTime, 0.03f);
-	if (elapsed < 0) {
-		lastRewindTime = currentTime;
-		return false;  // Ignored whatever inputs may have happened to exit mode; do not apply state.
-	}
-	if (elapsed < 0.01f) {
-		return false;  // Ignored whatever inputs may have happened to exit mode; do not apply state.
-	}
-	lastRewindTime = currentTime;
-	int buttonsDown = (abs(ci.Throttle) > 0.1 ? 0x01 : 0) |
-		(abs(ci.Roll) > 0.1 ? 0x02 : 0) |
-		(ci.Handbrake ? 0x04 : 0) |
-		(ci.Jump ? 0x08 : 0) |
-		(ci.ActivateBoost ? 0x10 : 0) |
-		(ci.HoldingBoost ? 0x20 : 0) |
-		((rewindState.atCheckpoint || rewindState.justLoadedQuickCheckpoint) && abs(ci.Steer) >= .05 ? 0x40 : 0) |
-		((rewindState.atCheckpoint || rewindState.justLoadedQuickCheckpoint || abs(ci.Pitch) >= .7) && abs(ci.Pitch) >= .05 ? 0x80 : 0);
-	// See if we should exit rewind mode due to input.
-	if (buttonsDown != 0) {
-		if ((buttonsDown > rewindState.buttonsDown && currentTime - lastRecordTime > 0.1f) ||
-			currentTime - lastRecordTime > 0.5f) {
-			log("resuming...");
-			setFrozen(false, false);
-			lastRecordTime = currentTime;
-			dodgeExpiration = (latest.car.hasDodge && latest.car.lastJumped != -1) ? (currentTime + MAX_DODGE_TIME - latest.car.lastJumped) : 0;
-			if (!rewindState.atCheckpoint) {
-				log("quick checkpoint taken");
-				hasQuickCheckpoint = true;
-				quickCheckpoint = latest;
-				if (deleteFutureHistory) {
-					size_t current = std::clamp<size_t>(
-						history.size() - 1 + size_t(ceil(rewindState.virtualTimeOffset / snapshotInterval)),
-						0, history.size() - 1);
-					history.erase(history.begin() + current, history.end());
-				}
-			}
-			return false; // Leaving rewind; do not apply state.
-		}
-		rewindState.buttonsDown = buttonsDown;
-		return true; // Staying in rewind; apply state.
-	}
-	rewindState.buttonsDown = buttonsDown;
+    if (buttonsDown != 0) {
+        if ((buttonsDown > rewindState.buttonsDown && currentTime - lastRecordTime > .1f) ||
+            currentTime - lastRecordTime > .5f) {
+            log("resuming...");
+            setFrozen(false, false); // Also invalidates the optional overlay playback feed.
+            lastRecordTime = currentTime; // Exclude the frozen duration from recorded time.
+            dodgeExpiration = (latest.car.hasDodge && latest.car.lastJumped != -1)
+                ? currentTime + MAX_DODGE_TIME - latest.car.lastJumped : 0.0f;
+            if (!rewindState.atCheckpoint) {
+                log("quick checkpoint taken");
+                hasQuickCheckpoint = true;
+                quickCheckpoint = latest;
+                if (deleteFutureHistory) {
+                    // Preserve the recorded frame at/before the displayed rewind cursor.
+                    history.truncate(historyCursorIndex() + 1);
+                }
+            }
+            return false;
+        }
+        rewindState.buttonsDown = buttonsDown;
+        if (!rewindState.atCheckpoint && !rewindState.justLoadedQuickCheckpoint)
+            selectHistoryFrame();
+        return true;
+    }
+    rewindState.buttonsDown = buttonsDown;
 
-	// Determine how much to rewind / advance time.
-	if (abs(ci.Steer) < .05f) { // Ignore slight input; keep current game state.
-		return true; // Ignoring input; apply state.
-	}
-	rewindState.deleting = false;
-	if (ci.Steer < -.95 && rewindState.holdingFor <= 0) {
-		rewindState.holdingFor -= elapsed;
-	} else if (ci.Steer > .95 && rewindState.holdingFor >= 0) {
-		rewindState.holdingFor += elapsed;
-	} else {
-		rewindState.holdingFor = 0;
-	}
-	float factor = std::clamp(abs(rewindState.holdingFor) * 2, 1.0f, 10.0f);
-
-	// How much (in seconds) to move "current" (positive or negative)
-	float deltaElapsed = factor * elapsed * ci.Steer; // full left = 2-5 seconds/second
-
-	rewindState.virtualTimeOffset = std::clamp(
-		rewindState.virtualTimeOffset + deltaElapsed, -snapshotInterval * history.size(), .0f);
-	float historyOffset = rewindState.virtualTimeOffset / snapshotInterval;
-	size_t current = std::clamp<size_t>(
-		history.size() + size_t(floor(historyOffset)), 0, history.size() - 1);
-	if (current < (history.size() - 1) /* && NEED TO INTERPOLATE */) {
-		float advancePct = 1 - (historyOffset - floor(historyOffset));
-		latest = GameState(history.at(current), history.at(current+1), advancePct);
-		return true; // Apply new state.
-	}
-	latest = history.at(current);
-	return true; // Apply new state.
+    if (abs(ci.Steer) >= .05f) {
+        rewindState.deleting = false;
+        rewindState.atCheckpoint = false;
+        rewindState.justLoadedQuickCheckpoint = false;
+        if (ci.Steer < -.95f && rewindState.holdingFor <= 0.0f)
+            rewindState.holdingFor -= elapsed;
+        else if (ci.Steer > .95f && rewindState.holdingFor >= 0.0f)
+            rewindState.holdingFor += elapsed;
+        else
+            rewindState.holdingFor = 0.0f;
+        const float factor = std::clamp(abs(rewindState.holdingFor) * 2.0f, 1.0f, 10.0f);
+        const float delta = factor * elapsed * ci.Steer;
+        const double historySpan = history.back().timestamp - history.front().timestamp;
+        rewindState.virtualTimeOffset = std::clamp(
+            rewindState.virtualTimeOffset + delta, -static_cast<float>(historySpan), 0.0f);
+    }
+    if (!rewindState.atCheckpoint && !rewindState.justLoadedQuickCheckpoint)
+        selectHistoryFrame();
+    else
+        clearOverlayInput();
+    return true;
 }
 
-void CheckpointPlugin::record(ServerWrapper sw)
+// The timeline indexes real elapsed recording timestamps, rather than assuming
+// equidistant history frames, so delayed/missed callbacks do not distort scrubbing.
+std::size_t CheckpointPlugin::historyCursorIndex() const {
+    if (history.empty()) return 0;
+    const double target = std::clamp(
+        history.back().timestamp + static_cast<double>(rewindState.virtualTimeOffset),
+        history.front().timestamp, history.back().timestamp);
+    return HistoryTimeline::IndexAt(history, target);
+}
+
+void CheckpointPlugin::clearOverlayInput() {
+    publishedIndex = static_cast<std::size_t>(-1);
+    auto active = cvarManager->getCvar("cpt_overlay_history_active");
+    if (!active.IsNull() && active.getBoolValue()) active.setValue(false);
+}
+
+void CheckpointPlugin::selectHistoryFrame() {
+    if (!rewindMode || history.empty() || rewindState.atCheckpoint ||
+        rewindState.justLoadedQuickCheckpoint) {
+        clearOverlayInput();
+        return;
+    }
+    const std::size_t current = historyCursorIndex();
+    const double target = std::clamp(
+        history.back().timestamp + static_cast<double>(rewindState.virtualTimeOffset),
+        history.front().timestamp, history.back().timestamp);
+    if (current + 1 < history.size()) {
+        const auto& earlier = history[current];
+        const auto& later = history[current + 1];
+        const double duration = later.timestamp - earlier.timestamp;
+        const float alpha = duration > 0.0
+            ? static_cast<float>(std::clamp((target - earlier.timestamp) / duration, 0.0, 1.0))
+            : 0.0f;
+        // GameState's historical interpolation constructor weights its FIRST
+        // argument by percent (i.e., inverse of conventional lerp alpha).
+        latest = GameState(earlier.state, later.state, 1.0f - alpha);
+    } else {
+        latest = history[current].state;
+    }
+    // Digital button events are sampled; never interpolate jump/boost/etc.
+    auto active = cvarManager->getCvar("cpt_overlay_history_active");
+    auto payload = cvarManager->getCvar("cpt_overlay_history_input");
+    if (!active.IsNull() && !payload.IsNull() &&
+        (current != publishedIndex || !active.getBoolValue())) {
+        payload.setValue(OverlayInputProtocol::Encode(OverlayInputProtocol::FromControllerInput(history[current].input)));
+        active.setValue(true);
+        publishedIndex = current;
+    }
+}
+
+void CheckpointPlugin::record(ServerWrapper sw, const ControllerInput& appliedInput, std::int64_t resultPhysicsFrame)
 {
-	float currentTime = sw.GetSecondsElapsed();
-	float elapsed = currentTime - lastRecordTime;
-	if (elapsed < 0) {
-		elapsed = snapshotInterval;
-	}
-	if (elapsed < snapshotInterval) {
-		return;
-	}
+	const float currentTime = sw.GetSecondsElapsed();
+    float elapsed = currentTime - lastRecordTime;
+    if (elapsed < 0.0f) {
+        // A restarted server clock cannot share the previous recording timeline.
+        history.clear();
+        clearOverlayInput();
+        lastRecordTime = currentTime;
+        elapsed = 0.0f;
+    }
+    if (elapsed <= 0.0f || (snapshotInterval > 0.0f && elapsed < snapshotInterval))
+        return;
 	// This cannot be event-based since goals may be disabled.
 	if (playingFromCheckpoint && (resetOnGoal || resetOnBallGround)) {
 		auto ball = sw.GetBall();
@@ -748,6 +894,8 @@ void CheckpointPlugin::record(ServerWrapper sw)
 	}
 
 	lastRecordTime = currentTime;
+    const auto captureStart = profileHistory ? std::chrono::steady_clock::now()
+        : std::chrono::steady_clock::time_point{};
 	if (dodgeExpiration != 0) {
 		// If the timer expires or if the player double-jumps or gets a reset,
 		// clear the jump timer so we don't take the player's dodge.
@@ -765,15 +913,54 @@ void CheckpointPlugin::record(ServerWrapper sw)
 		latest.ball.apply(sw.GetBall());
 	}
 
-	// TODO: use a ring buffer?
-	if (history.size() == maxHistory) {
-		history.erase(history.begin());
-	}
-	if (dodgeExpiration == 0) {
-		history.emplace_back(gameWrapper);
-	} else {
-		history.emplace_back(gameWrapper, MAX_DODGE_TIME - currentTime + dodgeExpiration);
-	}
+    // The current state is the RESULT of the immediately previous physics step.
+    // Store the input applied in that step, not the new input arriving right now.
+    // Elapsed in-game timestamps remain authoritative for scrubbing, even if
+    // optional snapshot decimation is enabled.
+    HistoryFrame frame;
+    frame.state = dodgeExpiration == 0.0f
+        ? GameState(gameWrapper)
+        : GameState(gameWrapper, MAX_DODGE_TIME - currentTime + dodgeExpiration);
+    frame.input = appliedInput;
+    frame.physicsFrame = resultPhysicsFrame;
+    frame.timestamp = history.empty() ? 0.0 : history.back().timestamp + elapsed;
+    history.push_back(std::move(frame));
+    const double cutoff = history.back().timestamp - static_cast<double>(historyTime);
+    while (history.size() > 1 && history.front().timestamp < cutoff)
+        history.pop_front();
+
+    if (profileHistory) {
+        const auto now = std::chrono::steady_clock::now();
+        const double captureUs = std::chrono::duration<double, std::micro>(now - captureStart).count();
+        if (captureSamples == 0) {
+            profileWindowStart = now;
+            profileFirstGameTime = currentTime;
+            profileFirstPhysicsFrame = resultPhysicsFrame;
+            captureMicroseconds = 0.0;
+            captureMaxMicroseconds = 0.0;
+        }
+        captureMicroseconds += captureUs;
+        captureMaxMicroseconds = std::max(captureMaxMicroseconds, captureUs);
+        if (++captureSamples >= 600) {
+            const double wallSeconds = std::chrono::duration<double>(now - profileWindowStart).count();
+            const double gameSeconds = static_cast<double>(currentTime - profileFirstGameTime);
+            const double recordedHz = wallSeconds > 0.0 ? (captureSamples - 1) / wallSeconds : 0.0;
+            const double physicsHz = gameSeconds > 0.0
+                ? (resultPhysicsFrame - profileFirstPhysicsFrame) / gameSeconds : 0.0;
+            const double historySeconds = history.size() > 1
+                ? history.back().timestamp - history.front().timestamp : 0.0;
+            cvarManager->log("[Checkpoint] capture mean=" +
+                std::to_string(captureMicroseconds / captureSamples) +
+                " us max=" + std::to_string(captureMaxMicroseconds) +
+                " us; recorded=" + std::to_string(recordedHz) +
+                " Hz; physics=" + std::to_string(physicsHz) +
+                " frames/game-sec; history=" + std::to_string(history.size()) +
+                " frames (" + std::to_string(historySeconds) +
+                " s); gaps=" + std::to_string(skippedPhysicsFrames));
+            captureMicroseconds = 0.0;
+            captureSamples = 0;
+        }
+    }
 }
 
 void show(CanvasWrapper canvas, Vector2 *loc, std::string s) {
@@ -798,9 +985,7 @@ void CheckpointPlugin::Render(CanvasWrapper canvas) {
 		show(canvas, &loc, "hasQuickCheckpoint: " + std::to_string(hasQuickCheckpoint));
 		show(canvas, &loc, "virtualTimeOffset: " + std::to_string(rewindState.virtualTimeOffset));
 		show(canvas, &loc, "buttonsDown: " + std::to_string(rewindState.buttonsDown));
-		size_t current = std::clamp<size_t>(
-			history.size() + size_t(ceil(rewindState.virtualTimeOffset / snapshotInterval)),
-			0, history.size() - 1);
+		const std::size_t current = historyCursorIndex();
 		show(canvas, &loc, "current: " + std::to_string(current));
 	}
 	if (!rewindMode) {

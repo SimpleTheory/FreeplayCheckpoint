@@ -135,7 +135,8 @@ setFile << R"(
 1|Show player boost while rewinding|cpt_show_boost
 1|Clean History -- Erases future history points when resuming|cpt_clean_history
 5|History Length (seconds)|cpt_history_length|10|120
-5|History Refresh Rate (ms)|cpt_snapshot_interval|1|10
+5|History Sampling (0 = every physics tick, 1..10 = 10..100 ms)|cpt_snapshot_interval|0|10
+1|Profile snapshot cost, rate and history duration (600 samples)|cpt_history_profile
 9|
 1|Debug -- Show debugging state|cpt_debug
 9|

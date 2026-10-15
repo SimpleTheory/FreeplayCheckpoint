@@ -11,6 +11,14 @@
 
 #include "utils/parser.h"
 #include "state.h"
+#include "HistoryRing.h"
+#include "HistoryTimeline.h"
+#include "OverlayInputProtocol.h"
+#include "bakkesmod/wrappers/GameObject/CarWrapper.h"
+#include <chrono>
+#include <cstdint>
+#include "PhysicsInputPairing.h"
+#include <cstddef>
 #include "IMGUI/imgui.h"
 #include "IMGUI/imfilebrowser.h"
 #include "bakkesmod/plugin/bakkesmodplugin.h"
@@ -55,6 +63,16 @@ struct RewindState {
 	int buttonsDown = 0x7f;
 };
 
+// Runtime rewind frames are deliberately separate from saved checkpoint files.
+// Persisted GameState serialization (SAVE_FILE_VERSION) is unchanged.
+struct HistoryFrame {
+    GameState state;
+    ControllerInput input{}; // Preserve all available SDK input fields.
+    double timestamp = 0.0; // Monotonic recorded-play time (seconds).
+    // The input was applied in physicsFrame - 1; this state was read in physicsFrame.
+    std::int64_t physicsFrame = -1;
+};
+
 class CheckpointPlugin
 	: public BakkesMod::Plugin::BakkesModPlugin,
       public BakkesMod::Plugin::PluginWindow
@@ -88,7 +106,7 @@ class CheckpointPlugin
 
 private:
 	RewindState rewindState;
-	std::vector<GameState> history;
+	HistoryRing<HistoryFrame> history;
 	GameState latest;
 	std::vector<GameState> checkpoints;
 	std::vector<bool> locks;
@@ -164,7 +182,25 @@ private:
 	void saveCheckpointFile();
 
 	void Render(CanvasWrapper canvas);
-	void record(ServerWrapper sw);
+    // POST SetVehicleInput observes the current pre-simulation state and supplies
+    // the current tick's vehicle input. At the next tick it can finalize the prior pair.
+    void OnVehicleInput(CarWrapper car, void* params);
+    void record(ServerWrapper sw, const ControllerInput& appliedInput, std::int64_t resultPhysicsFrame);
+    std::size_t historyCursorIndex() const;
+    void selectHistoryFrame();
+    void clearOverlayInput();
+    PhysicsInputPairing::Pairer<ControllerInput> physicsInputPairer;
+    std::uintptr_t trackedCarAddress = 0;
+    float lastInputGameTime = -1.0f;
+    std::uint64_t skippedPhysicsFrames = 0;
+    bool profileHistory = false;
+    double captureMicroseconds = 0.0;
+    double captureMaxMicroseconds = 0.0;
+    unsigned int captureSamples = 0;
+    std::chrono::steady_clock::time_point profileWindowStart{};
+    float profileFirstGameTime = 0.0f;
+    std::int64_t profileFirstPhysicsFrame = 0;
+    std::size_t publishedIndex = static_cast<std::size_t>(-1);
 	void loadLatestCheckpoint();
 	void loadCurCheckpoint();
 	void loadRandomCheckpoint();
