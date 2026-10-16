@@ -1,2 +1,0 @@
-# Optional portable protocol test (without SDK) on Windows, Linux or macOS:
-# c++ -std=c++17 -Iinclude tests/protocol_test.cpp -o protocol_test && ./protocol_test
