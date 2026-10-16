@@ -140,9 +140,10 @@ setFile << R"(
 9|
 1|Debug -- Show debugging state|cpt_debug
 9|
+1|Restore Active Dodge -- Restore flips from frozen properly and store corresponding .dodge files for saved checkpoints|cpt_restore_active_dodge
 9|
 9| Freeplay Checkpoint
-9| Bugs/Feature Requests: github.com/NitrOP7674 -or- on Discord: https://discord.gg/SPBxrtfrZw
+9| Bugs/Feature Requests: https://github.com/SimpleTheory/FreeplayCheckpoint
 9| ** Please make sure to read the README first! **
 )";
 	setFile.close();

@@ -147,7 +147,7 @@ private:
 	bool randomizeLoads = false;
 	bool showBoost = false;
 	bool disableDeleteOnDpadDown = false;
-    bool restoreActiveDodge = false; // Experimental, opt-in; legacy path unchanged by default.
+    bool restoreActiveDodge = true; // Experimental, opt-in; legacy path unchanged by default.
     bool debugDodgeResume = false;
 
 	void addBind(std::string key, std::string cmd);

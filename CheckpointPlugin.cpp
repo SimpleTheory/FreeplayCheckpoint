@@ -121,10 +121,10 @@ void CheckpointPlugin::onLoad()
 	boolvar("cpt_disable_workshop", "If set, disable in workshop", &disableWorkshop);
 	boolvar("cpt_show_boost", "If set, show player boost usage while rewinding", &showBoost);
     boolvar("cpt_restore_active_dodge",
-        "EXPERIMENT: resume at nearest recorded physics frame and restore active dodge component (0=legacy)",
+        "Resume at nearest recorded physics frame and restore active dodge component (0=legacy)",
         &restoreActiveDodge);
     boolvar("cpt_dodge_restore_debug",
-        "EXPERIMENT: log dodge/velocity values at enhanced resume", &debugDodgeResume);
+        "log dodge/velocity values at enhanced resume", &debugDodgeResume);
 
 	// Migration from cpt_next_prev_when_frozen to split variables.
 	if (ignorePNNotFrozen) {
