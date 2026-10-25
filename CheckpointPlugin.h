@@ -12,6 +12,8 @@
 #include "utils/parser.h"
 #include "state.h"
 #include "HistoryRing.h"
+#include "ShotHistory.h"
+#include "TrainingCheckpointStore.h"
 #include "HistoryTimeline.h"
 #include "ResumeFrameSelection.h"
 #include "DodgeHistory.h"
@@ -74,6 +76,7 @@ struct HistoryFrame {
     ControllerInput input{}; // Preserve all available SDK input fields.
     DodgeHistoryState dodge{}; // Runtime-only active dodge metadata, never serialized.
     FlipAngleBridge::Sample lastFlipAngle{}; // Last flip as of this physics frame.
+    bool startsSegment = false; // Never interpolate across a shot reset.
     double timestamp = 0.0; // Monotonic recorded-play time (seconds).
     // The input was applied in physicsFrame - 1; this state was read in physicsFrame.
     std::int64_t physicsFrame = -1;
@@ -138,6 +141,7 @@ private:
 	bool ignoreNext = false;
 	bool ignoreFreezeBall = false;
 	bool disableTraining = false;
+    bool trainingCheckpoints = false;
 	bool disableWorkshop = false;
 	bool debug = false;
 	bool resetOnGoal = false;
@@ -197,6 +201,7 @@ private:
 	void Render(CanvasWrapper canvas);
     // POST SetVehicleInput observes the current pre-simulation state and supplies
     // the current tick's vehicle input. At the next tick it can finalize the prior pair.
+    void breakRecordingSegment(float gameTime);
     void OnVehicleInput(CarWrapper car, void* params);
     void record(ServerWrapper sw, const ControllerInput& appliedInput, std::int64_t resultPhysicsFrame);
     std::size_t historyCursorIndex() const;
@@ -208,6 +213,9 @@ private:
     std::string publishedFlipWire;
     PhysicsInputPairing::Pairer<ControllerInput> physicsInputPairer;
     std::uintptr_t trackedCarAddress = 0;
+    std::uintptr_t trackedServerAddress = 0;
+    bool trackedCustomTraining = false;
+    bool historyBoundaryPending = true;
     float lastInputGameTime = -1.0f;
     std::uint64_t skippedPhysicsFrames = 0;
     bool profileHistory = false;

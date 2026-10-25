@@ -96,6 +96,7 @@ void CheckpointPlugin::setFrozen(bool car, bool ball) {
     // No input from before a freeze/unfreeze transition may be matched with
     // a state observed after that transition.
     physicsInputPairer.reset();
+    historyBoundaryPending = true;
     trackedCarAddress = 0;
     lastInputGameTime = -1.0f;
 	cvarManager->getCvar("cpt_car_frozen").setValue(car);
@@ -117,6 +118,7 @@ void CheckpointPlugin::onLoad()
 	boolvar("cpt_ignore_next", "If set, ignore next when not frozen", &ignorePrev);
 	boolvar("cpt_ignore_prev", "If set, ignore prev when not frozen", &ignoreNext);
 	boolvar("cpt_ignore_freeze_ball", "If set, ignore freeze ball when not frozen", &ignoreFreezeBall);
+	boolvar("cpt_training_checkpoints", "Allow saving and loading checkpoints in Custom Training", &trainingCheckpoints);
 	boolvar("cpt_disable_training", "If set, disable in custom training", &disableTraining);
 	boolvar("cpt_disable_workshop", "If set, disable in workshop", &disableWorkshop);
 	boolvar("cpt_show_boost", "If set, show player boost usage while rewinding", &showBoost);
@@ -256,7 +258,7 @@ void CheckpointPlugin::onLoad()
 	// Or load latest checkpoint if within N seconds.
 	gameWrapper->HookEvent("Function GameEvent_TA.Countdown.BeginState",
 		[this](std::string eventName) {
-			if (!enabledLoads()) {
+			if (!gameWrapper->IsInFreeplay() || !enabledLoads()) {
 				return;
 			}
 			int resetDelay = cvarManager->getCvar("cpt_load_after_reset").getIntValue();
@@ -295,15 +297,15 @@ void CheckpointPlugin::onLoad()
 	// If in rewind mode, add a checkpoint or delete the current checkpoint.
 	cvarManager->registerNotifier("cpt_do_checkpoint", std::bind(&CheckpointPlugin::doCheckpoint, this, _1), "Saves/restores/removes a checkpoint", PERMISSION_ALL);
 
-	cvarManager->registerNotifier("cpt_lock_checkpoint", std::bind(&CheckpointPlugin::lockCheckpoint, this, _1), "Lock/unlock a checkpoint", PERMISSION_FREEPLAY);
-	cvarManager->registerNotifier("cpt_prev_checkpoint", std::bind(&CheckpointPlugin::prevCheckpoint, this, _1), "Loads the previous checkpoint", PERMISSION_FREEPLAY);
-	cvarManager->registerNotifier("cpt_next_checkpoint", std::bind(&CheckpointPlugin::nextCheckpoint, this, _1), "Loads the next checkpoint", PERMISSION_FREEPLAY);
-	cvarManager->registerNotifier("cpt_rand_checkpoint", std::bind(&CheckpointPlugin::randCheckpoint, this, _1), "Restores a random saved checkpoint", PERMISSION_FREEPLAY);
+	cvarManager->registerNotifier("cpt_lock_checkpoint", std::bind(&CheckpointPlugin::lockCheckpoint, this, _1), "Lock/unlock a checkpoint", PERMISSION_ALL);
+	cvarManager->registerNotifier("cpt_prev_checkpoint", std::bind(&CheckpointPlugin::prevCheckpoint, this, _1), "Loads the previous checkpoint", PERMISSION_ALL);
+	cvarManager->registerNotifier("cpt_next_checkpoint", std::bind(&CheckpointPlugin::nextCheckpoint, this, _1), "Loads the next checkpoint", PERMISSION_ALL);
+	cvarManager->registerNotifier("cpt_rand_checkpoint", std::bind(&CheckpointPlugin::randCheckpoint, this, _1), "Restores a random saved checkpoint", PERMISSION_ALL);
 	cvarManager->registerNotifier("cpt_delete_all", std::bind(&CheckpointPlugin::deleteAllCheckpoints, this, _1), "Deletes ALL checkpoints", PERMISSION_ALL);
-	cvarManager->registerNotifier("cpt_mirror_state", std::bind(&CheckpointPlugin::mirrorState, this, _1), "Mirrors the current frozen state", PERMISSION_FREEPLAY);
-	cvarManager->registerNotifier("cpt_freeze_ball", std::bind(&CheckpointPlugin::freezeBallUnfreezeCar, this, _1), "Freezes/unfreezes the ball", PERMISSION_FREEPLAY);
+	cvarManager->registerNotifier("cpt_mirror_state", std::bind(&CheckpointPlugin::mirrorState, this, _1), "Mirrors the current frozen state", PERMISSION_ALL);
+	cvarManager->registerNotifier("cpt_freeze_ball", std::bind(&CheckpointPlugin::freezeBallUnfreezeCar, this, _1), "Freezes/unfreezes the ball", PERMISSION_ALL);
 	cvarManager->registerNotifier("cpt_copy", std::bind(&CheckpointPlugin::copyShot, this, _1), "Copies the frozen state / quick checkpoint / last checkpoint to the clipboard", PERMISSION_ALL);
-	cvarManager->registerNotifier("cpt_paste", std::bind(&CheckpointPlugin::pasteShot, this, _1), "Loads a checkpoint from the clipboard as a quick checkpoint", PERMISSION_FREEPLAY);
+	cvarManager->registerNotifier("cpt_paste", std::bind(&CheckpointPlugin::pasteShot, this, _1), "Loads a checkpoint from the clipboard as a quick checkpoint", PERMISSION_ALL);
 	cvarManager->registerNotifier("cpt_create_preset", std::bind(&CheckpointPlugin::createPreset, this, _1),"Creates a new checkpoint preset", PERMISSION_ALL);
 	cvarManager->registerNotifier("cpt_clone_preset", std::bind(&CheckpointPlugin::clonePreset, this, _1), "Clones the active checkpoint preset", PERMISSION_ALL);
 	cvarManager->registerNotifier("cpt_rename_preset",std::bind(&CheckpointPlugin::renamePreset, this, _1),"Renames the active checkpoint preset",PERMISSION_ALL);
@@ -344,6 +346,9 @@ bool CheckpointPlugin::enabledLoads() {
 	if (gameWrapper->IsPaused()) {
 		// Don't allow checkpoint operations while paused.
 		return false;
+	}
+	if (gameWrapper->IsInCustomTraining()) {
+		return !disableTraining && trainingCheckpoints;
 	}
 	if (!gameWrapper->IsInFreeplay()) {
 		return false;
@@ -515,7 +520,7 @@ void CheckpointPlugin::nextCheckpoint(std::vector<std::string> command) {
 }
 
 void CheckpointPlugin::lockCheckpoint(std::vector<std::string> command) {
-	if (gameWrapper->IsPaused() || !rewindMode || !rewindState.atCheckpoint) {
+	if (!enabledLoads() || !rewindMode || !rewindState.atCheckpoint) {
 		return;
 	}
 	rewindState.deleting = false;
@@ -547,7 +552,7 @@ void CheckpointPlugin::doCheckpoint(std::vector<std::string> command) {
 			saveCheckpointFile();
 			return;
 		}
-		if (gameWrapper->IsInCustomTraining()) {
+		if (gameWrapper->IsInCustomTraining() && !trainingCheckpoints) {
 			// Only support loading the quick checkpoint for now.
 			if (hasQuickCheckpoint) {
 				loadLatestCheckpoint();
@@ -611,7 +616,7 @@ void CheckpointPlugin::doCheckpoint(std::vector<std::string> command) {
             const double target = std::clamp(
                 history.back().timestamp + static_cast<double>(rewindState.virtualTimeOffset),
                 history.front().timestamp, history.back().timestamp);
-            const auto i = ResumeFrameSelection::NearestIndex(history, target);
+            const auto i = ShotHistory::ResumeIndex(history, target);
             if (history[i].dodge.valid) {
                 saved = history[i].state;
                 savedDodge = history[i].dodge;
@@ -681,11 +686,13 @@ void CheckpointPlugin::loadCurCheckpoint() {
 void CheckpointPlugin::loadGameState(const GameState& state, const DodgeHistoryState* dodge) {
 	latest = state;
     selectedCheckpointDodge = dodge ? *dodge : DodgeHistoryState{};
+    historyBoundaryPending = true;
     // A v1 checkpoint cannot tell us the most recent flip. An active v2-sidecar
     // dodge can supply its angle; invalid data is published as invalid.
     publishFlipAngle(FlipAngleBridge::FromActiveDodge(selectedCheckpointDodge));
 	ServerWrapper sw = gameWrapper->GetGameEventAsServer();
-	if (cvarManager->getCvar("sv_soccar_enablegoal").getBoolValue()) {
+	if (gameWrapper->IsInFreeplay() &&
+        cvarManager->getCvar("sv_soccar_enablegoal").getBoolValue()) {
 		sw.PlayerResetTraining(); // In case a goal was just scored, there may be no ball.
 	}
 	latest.apply(gameWrapper, false);
@@ -704,11 +711,31 @@ void CheckpointPlugin::loadGameState(const GameState& state, const DodgeHistoryS
 void CheckpointPlugin::OnPreAsync(std::string funcName)
 {
     if (!gameWrapper->IsInFreeplay() && !gameWrapper->IsInCustomTraining()) {
+        history.clear();
+        trackedServerAddress = 0;
+        historyBoundaryPending = true;
         clearOverlayInput();
         resetFlipAngle();
         return;
     }
 	ServerWrapper sw = gameWrapper->GetGameEventAsServer();
+    if (!sw) return;
+    const bool customTraining = gameWrapper->IsInCustomTraining();
+    if (trackedServerAddress != sw.memory_address || trackedCustomTraining != customTraining) {
+        history.clear();
+        physicsInputPairer.reset();
+        trackedCarAddress = 0;
+        lastInputGameTime = -1.0f;
+        lastRecordTime = sw.GetSecondsElapsed();
+        historyBoundaryPending = true;
+        hasQuickCheckpoint = false;
+        playingFromCheckpoint = false;
+        dodgeExpiration = 0.0f;
+        setFrozen(false, false);
+        resetFlipAngle();
+        trackedServerAddress = sw.memory_address;
+        trackedCustomTraining = customTraining;
+    }
 	if (sw.GetBall().IsNull() || sw.GetGameCar().IsNull()) {
         clearOverlayInput();
 		return;
@@ -719,6 +746,16 @@ void CheckpointPlugin::OnPreAsync(std::string funcName)
 			applyVariance(latest).apply(gameWrapper, showBoost);
 		}
     }
+}
+
+void CheckpointPlugin::breakRecordingSegment(float gameTime) {
+    physicsInputPairer.reset();
+    if (!gameWrapper->IsInCustomTraining()) history.clear();
+    historyBoundaryPending = true;
+    lastRecordTime = gameTime;
+    dodgeExpiration = 0.0f;
+    resetFlipAngle();
+    clearOverlayInput();
 }
 
 // Called at the physics rate, independently of PlayerMove and rendering.
@@ -735,12 +772,15 @@ void CheckpointPlugin::OnVehicleInput(CarWrapper car, void* params)
     }
 
     ServerWrapper sw = gameWrapper->GetGameEventAsServer();
+    if (!sw || trackedServerAddress != sw.memory_address ||
+        trackedCustomTraining != gameWrapper->IsInCustomTraining()) return;
     const CarWrapper localCar = sw.GetGameCar();
     if (!localCar || localCar.memory_address != car.memory_address) {
         // Do not disturb the local player's pending pair for other cars.
         return;
     }
     if (sw.GetBall().IsNull()) {
+        historyBoundaryPending = true;
         physicsInputPairer.reset();
         return;
     }
@@ -752,19 +792,9 @@ void CheckpointPlugin::OnVehicleInput(CarWrapper car, void* params)
 
     const float gameTime = sw.GetSecondsElapsed();
     const auto physicsFrame = static_cast<std::int64_t>(engine.GetPhysicsFrame());
-    if (trackedCarAddress != 0 && trackedCarAddress != car.memory_address) {
-        physicsInputPairer.reset();
-        history.clear(); // New car's physics state cannot be interpolated with the old car.
-        resetFlipAngle();
-        lastRecordTime = 0.0f;
-        clearOverlayInput();
-    }
-    if (lastInputGameTime >= 0.0f && gameTime < lastInputGameTime) {
-        physicsInputPairer.reset();
-        history.clear(); // Reset/restarted simulation clock.
-        resetFlipAngle();
-        lastRecordTime = 0.0f;
-        clearOverlayInput();
+    if ((trackedCarAddress != 0 && trackedCarAddress != car.memory_address) ||
+        (lastInputGameTime >= 0.0f && gameTime < lastInputGameTime)) {
+        breakRecordingSegment(gameTime);
     }
     trackedCarAddress = car.memory_address;
     lastInputGameTime = gameTime;
@@ -774,10 +804,7 @@ void CheckpointPlugin::OnVehicleInput(CarWrapper car, void* params)
     if (outcome.kind == PhysicsInputPairing::Kind::Gap) {
         ++skippedPhysicsFrames; // Do not invent the input for a missing step.
     } else if (outcome.kind == PhysicsInputPairing::Kind::Reset) {
-        history.clear();
-        resetFlipAngle();
-        lastRecordTime = 0.0f;
-        clearOverlayInput();
+        breakRecordingSegment(gameTime);
     } else if (outcome.kind == PhysicsInputPairing::Kind::Matched) {
         // The observed state belongs to this physics frame; the matched input
         // was supplied for the immediately preceding physics frame.
@@ -839,7 +866,7 @@ bool CheckpointPlugin::rewind(ServerWrapper sw) {
                     const double target = std::clamp(
                         history.back().timestamp + static_cast<double>(rewindState.virtualTimeOffset),
                         history.front().timestamp, history.back().timestamp);
-                    resumeIndex = ResumeFrameSelection::NearestIndex(history, target);
+                    resumeIndex = ShotHistory::ResumeIndex(history, target);
                     if (history[resumeIndex].dodge.valid) {
                         latest = history[resumeIndex].state;
                         resumeDodge = history[resumeIndex].dodge;
@@ -970,7 +997,7 @@ void CheckpointPlugin::selectHistoryFrame() {
     const double target = std::clamp(
         history.back().timestamp + static_cast<double>(rewindState.virtualTimeOffset),
         history.front().timestamp, history.back().timestamp);
-    if (current + 1 < history.size()) {
+    if (current + 1 < history.size() && !history[current + 1].startsSegment) {
         const auto& earlier = history[current];
         const auto& later = history[current + 1];
         const double duration = later.timestamp - earlier.timestamp;
@@ -1002,12 +1029,8 @@ void CheckpointPlugin::record(ServerWrapper sw, const ControllerInput& appliedIn
 	const float currentTime = sw.GetSecondsElapsed();
     float elapsed = currentTime - lastRecordTime;
     if (elapsed < 0.0f) {
-        // A restarted server clock cannot share the previous recording timeline.
-        history.clear();
-        resetFlipAngle();
-        clearOverlayInput();
-        lastRecordTime = currentTime;
-        elapsed = 0.0f;
+        breakRecordingSegment(currentTime);
+        return; // Re-seed input pairing after the clock discontinuity.
     }
     if (elapsed <= 0.0f || (snapshotInterval > 0.0f && elapsed < snapshotInterval))
         return;
@@ -1066,12 +1089,27 @@ void CheckpointPlugin::record(ServerWrapper sw, const ControllerInput& appliedIn
     frame.state = dodgeExpiration == 0.0f
         ? GameState(gameWrapper)
         : GameState(gameWrapper, MAX_DODGE_TIME - currentTime + dodgeExpiration);
-    frame.input = appliedInput;
+    frame.startsSegment = historyBoundaryPending;
+    if (gameWrapper->IsInCustomTraining() && !history.empty() && !historyBoundaryPending) {
+        const auto& previous = history.back().state;
+        const auto ballDelta = frame.state.ball.location - previous.ball.location;
+        const auto carDelta = frame.state.car.actorState.location - previous.car.actorState.location;
+        frame.startsSegment = frame.startsSegment || ShotHistory::Discontinuous(
+            previous.time, frame.state.time, elapsed, ballDelta.magnitude(), carDelta.magnitude());
+        if (frame.startsSegment) {
+            resetFlipAngle();
+            dodgeExpiration = 0.0f;
+            // Don't carry an expired-jump override into the new shot.
+            frame.state = GameState(gameWrapper);
+        }
+    }
+    historyBoundaryPending = false;
+    frame.input = frame.startsSegment ? ControllerInput{} : appliedInput;
     frame.dodge = captureDodgeHistory(sw.GetGameCar());
     frame.lastFlipAngle = flipAngleTracker.observe(frame.dodge);
     publishFlipAngle(frame.lastFlipAngle);
     frame.physicsFrame = resultPhysicsFrame;
-    frame.timestamp = history.empty() ? 0.0 : history.back().timestamp + elapsed;
+    frame.timestamp = history.empty() ? 0.0 : history.back().timestamp + ShotHistory::Elapsed(elapsed, frame.startsSegment);
     history.push_back(std::move(frame));
     const double cutoff = history.back().timestamp - static_cast<double>(historyTime);
     while (history.size() > 1 && history.front().timestamp < cutoff)
@@ -1227,6 +1265,7 @@ void CheckpointPlugin::loadCheckpointFile() {
 	}
 
     in.close();
+    TrainingCheckpointStore::Load(path, checkpoints);
     if (!DodgeCheckpointStore::Load(path, checkpoints, checkpointDodge)) {
         checkpointDodge.assign(checkpoints.size(), {});
         // Missing files are expected for old presets, no warning needed.
@@ -1256,6 +1295,8 @@ void CheckpointPlugin::saveCheckpointFile() {
         cvarManager->log("Freeplay Checkpoint: failed to finish writing the v1 preset");
         return;
     }
+    if (!TrainingCheckpointStore::Save(getCurrentPresetPath(), checkpoints))
+        cvarManager->log("Freeplay Checkpoint: training timers could not be saved");
     if (!DodgeCheckpointStore::Save(getCurrentPresetPath(), checkpoints, checkpointDodge))
         cvarManager->log("Freeplay Checkpoint: dodge sidecar could not be written; v1 preset remains usable");
 }

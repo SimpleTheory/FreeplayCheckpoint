@@ -542,6 +542,15 @@ void CheckpointPlugin::renamePreset(
             if (sidecarEc) cvarManager->log("Freeplay Checkpoint: dodge metadata rename failed; old checkpoint data still works");
         }
     }
+    {
+        const auto oldSidecar = TrainingCheckpointStore::SidecarPath(oldPath);
+        const auto newSidecar = TrainingCheckpointStore::SidecarPath(newPath);
+        std::error_code sidecarEc;
+        if (std::filesystem::exists(oldSidecar, sidecarEc) && !sidecarEc) {
+            std::filesystem::rename(oldSidecar, newSidecar, sidecarEc);
+            if (sidecarEc) cvarManager->log("Freeplay Checkpoint: training timer metadata rename failed; old checkpoint data still works");
+        }
+    }
 	// Updating cpt_filename reloads the same preset under its new name.
 	cvarManager->getCvar("cpt_filename").setValue(newFilename);
 	renameCvar.setValue("");
@@ -598,6 +607,10 @@ void CheckpointPlugin::deletePreset(
     {
         std::error_code sidecarEc;
         std::filesystem::remove(DodgeCheckpointStore::SidecarPath(getPresetPath(currentFilename)), sidecarEc);
+    }
+    {
+        std::error_code sidecarEc;
+        std::filesystem::remove(TrainingCheckpointStore::SidecarPath(getPresetPath(currentFilename)), sidecarEc);
     }
 	allowDeleteCvar.setValue(false);
 
@@ -700,6 +713,16 @@ void CheckpointPlugin::importPresetFile(
             std::filesystem::copy_file(sourceSidecar, destinationSidecar,
                 std::filesystem::copy_options::none, sidecarEc);
             if (sidecarEc) cvarManager->log("Freeplay Checkpoint: dodge metadata import failed; v1 preset still works");
+        }
+    }
+    {
+        const auto sourceSidecar = TrainingCheckpointStore::SidecarPath(source);
+        const auto destinationSidecar = TrainingCheckpointStore::SidecarPath(destination);
+        std::error_code sidecarEc;
+        if (std::filesystem::exists(sourceSidecar, sidecarEc) && !sidecarEc) {
+            std::filesystem::copy_file(sourceSidecar, destinationSidecar,
+                std::filesystem::copy_options::none, sidecarEc);
+            if (sidecarEc) cvarManager->log("Freeplay Checkpoint: training timer metadata import failed; v1 preset still works");
         }
     }
     /*
@@ -845,6 +868,16 @@ void CheckpointPlugin::clonePreset(
             std::filesystem::copy_file(sourceSidecar, destinationSidecar,
                 std::filesystem::copy_options::none, sidecarEc);
             if (sidecarEc) cvarManager->log("Freeplay Checkpoint: dodge metadata clone failed; v1 preset still works");
+        }
+    }
+    {
+        const auto sourceSidecar = TrainingCheckpointStore::SidecarPath(sourcePath);
+        const auto destinationSidecar = TrainingCheckpointStore::SidecarPath(destinationPath);
+        std::error_code sidecarEc;
+        if (std::filesystem::exists(sourceSidecar, sidecarEc) && !sidecarEc) {
+            std::filesystem::copy_file(sourceSidecar, destinationSidecar,
+                std::filesystem::copy_options::none, sidecarEc);
+            if (sidecarEc) cvarManager->log("Freeplay Checkpoint: training timer metadata clone failed; v1 preset still works");
         }
     }
 	// The clone now exists, so it is safe for the filename callback to load it.

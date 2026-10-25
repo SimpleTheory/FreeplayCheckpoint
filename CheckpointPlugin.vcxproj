@@ -129,6 +129,8 @@
   <ItemGroup>
     <ClInclude Include="pch.h" />
     <ClInclude Include="CheckpointPlugin.h" />
+    <ClInclude Include="ShotHistory.h" />
+    <ClInclude Include="TrainingCheckpointStore.h" />
     <ClInclude Include="state.h" />
     <ClInclude Include="HistoryRing.h" />
     <ClInclude Include="PhysicsInputPairing.h" />

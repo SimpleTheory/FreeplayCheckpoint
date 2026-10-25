@@ -12,9 +12,12 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 TESTS = (
     "tests/ring_test.cpp", "tests/timeline_test.cpp", "tests/resume_selection_test.cpp", "tests/dodge_history_test.cpp",
     "tests/physics_input_pairing_test.cpp", "tests/flip_angle_bridge_test.cpp", "tests/protocol_test.cpp", "tests/dodge_sidecar_test.cpp",
-    "ControllerInputOverlay/tests/protocol_test.cpp",
+    "tests/shot_history_test.cpp", "tests/training_store_test.cpp",
     "verification/rollback_regression_test.cpp",
 )
+if (ROOT / "ControllerInputOverlay/tests/protocol_test.cpp").is_file():
+    TESTS += ("ControllerInputOverlay/tests/protocol_test.cpp",)
+
 compiler = sys.argv[1] if len(sys.argv) > 1 else next((name for name in ("clang++", "g++", "cl") if shutil.which(name)), None)
 if not compiler:
     raise SystemExit("No C++ compiler found. Supply compiler path or install C++17 compiler.")

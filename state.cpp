@@ -239,7 +239,7 @@ GameState::GameState(const GameState &lh, const GameState &rh, float percent) {
 	ball = ActorState(lh.ball, rh.ball, percent);
 	car = CarState(lh.car, rh.car, percent);
 	if (lh.time != -1 && rh.time != -1) {
-		time = (lh.time + rh.time) / 2;
+		time = lh.time * percent + rh.time * (1.0f - percent);
 	} else {
 		time = -1;
 	}
@@ -251,19 +251,16 @@ void GameState::apply(std::shared_ptr<GameWrapper> gw, bool showBoost) const {
 		return;
 	}
 	if (gw->IsInCustomTraining()) {
-		if (time == -1) {
-			// Don't allow loading non-CT state into CT.
-			return;
-		} else {
-			gw->GetCurrentGameState().SetGameTimeRemaining(time);
-		}
+        // Legacy/freeplay checkpoints have no saved training timer. Keep the
+        // current timer when importing one rather than refusing its physics.
+        if (time >= 0.0f) gw->GetCurrentGameState().SetGameTimeRemaining(time);
 	}
 	ball.apply(sw.GetBall());
 	car.apply(sw.GetGameCar(), showBoost);
 }
 
 GameState GameState::mirror() const {
-	GameState gs;
+	GameState gs = *this;
 	gs.car = car.mirror();
 	gs.ball = ball.mirror();
 	return gs;
