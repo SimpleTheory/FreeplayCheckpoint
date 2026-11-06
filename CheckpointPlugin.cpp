@@ -750,7 +750,7 @@ void CheckpointPlugin::OnPreAsync(std::string funcName)
 
 void CheckpointPlugin::breakRecordingSegment(float gameTime) {
     physicsInputPairer.reset();
-    if (!gameWrapper->IsInCustomTraining()) history.clear();
+    // Keep earlier shots in rewind history; the next frame starts a new segment.
     historyBoundaryPending = true;
     lastRecordTime = gameTime;
     dodgeExpiration = 0.0f;
@@ -1090,7 +1090,7 @@ void CheckpointPlugin::record(ServerWrapper sw, const ControllerInput& appliedIn
         ? GameState(gameWrapper)
         : GameState(gameWrapper, MAX_DODGE_TIME - currentTime + dodgeExpiration);
     frame.startsSegment = historyBoundaryPending;
-    if (gameWrapper->IsInCustomTraining() && !history.empty() && !historyBoundaryPending) {
+    if (!history.empty() && !historyBoundaryPending) {
         const auto& previous = history.back().state;
         const auto ballDelta = frame.state.ball.location - previous.ball.location;
         const auto carDelta = frame.state.car.actorState.location - previous.car.actorState.location;
