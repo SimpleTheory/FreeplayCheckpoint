@@ -77,6 +77,11 @@ Note: assumes default bindings from above.
   - **Load random checkpoint**:
     - When not frozen and `cpt_do_checkpoint` is pressed, load a random checkpoint instead
       of the latest one.
+  - **Respawn all boost pads when loading a checkpoint (Freeplay)** (default off):
+    - Respawns field boost pads whenever a saved or quick checkpoint is loaded, including automatic resets.
+    - Does not reset pads merely by freezing, scrubbing history, or saving a checkpoint.
+    - The checkpoint still restores the car's recorded boost amount.
+    - Console toggle: `cpt_respawn_boost_on_checkpoint 1` (enable) or `0` (disable).
 - **Auto-reset checkpoint**:
   - Allows drilling a shot or running through shots like a training pack.
 - **Presets**:

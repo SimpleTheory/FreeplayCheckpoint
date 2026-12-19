@@ -78,6 +78,7 @@ void CheckpointPlugin::writeSettingsFile() {
 9|
 1|Randomly mirror when loading checkpoint|cpt_mirror_loads
 1|Load random checkpoint instead of latest|cpt_randomize_loads
+1|Respawn all boost pads when loading a checkpoint (Freeplay)|cpt_respawn_boost_on_checkpoint
 8|
 9|
 9|Auto-reset checkpoint - reset when the following occurs:

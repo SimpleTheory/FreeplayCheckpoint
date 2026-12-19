@@ -150,6 +150,7 @@ private:
 	bool mirrorLoads = false;
 	bool randomizeLoads = false;
 	bool showBoost = false;
+	bool respawnBoostOnCheckpoint = false;
 	bool disableDeleteOnDpadDown = false;
     bool restoreActiveDodge = true; // Experimental, opt-in; legacy path unchanged by default.
     bool debugDodgeResume = false;
@@ -229,6 +230,7 @@ private:
 	void loadLatestCheckpoint();
 	void loadCurCheckpoint();
 	void loadRandomCheckpoint();
+	void loadCheckpointState(const GameState&, const DodgeHistoryState* dodge = nullptr);
 	void loadGameState(const GameState&, const DodgeHistoryState* dodge = nullptr);
 	void log(std::string s);
 	void boolvar(std::string name, std::string desc, bool* var);

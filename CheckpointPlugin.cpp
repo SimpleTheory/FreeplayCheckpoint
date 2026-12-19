@@ -122,6 +122,7 @@ void CheckpointPlugin::onLoad()
 	boolvar("cpt_disable_training", "If set, disable in custom training", &disableTraining);
 	boolvar("cpt_disable_workshop", "If set, disable in workshop", &disableWorkshop);
 	boolvar("cpt_show_boost", "If set, show player boost usage while rewinding", &showBoost);
+	boolvar("cpt_respawn_boost_on_checkpoint", "Respawn all field boost pads when loading a checkpoint in Freeplay", &respawnBoostOnCheckpoint);
     boolvar("cpt_restore_active_dodge",
         "Resume at nearest recorded physics frame and restore active dodge component (0=legacy)",
         &restoreActiveDodge);
@@ -426,7 +427,7 @@ void CheckpointPlugin::pasteShot(std::vector<std::string> command) {
 	}
 	quickCheckpoint = GameState(input.substr(4, input.size() - 5));
     quickCheckpointDodge = {}; // cpv1 clipboard has no component metadata.
-	loadGameState(quickCheckpoint);
+	loadCheckpointState(quickCheckpoint);
 	hasQuickCheckpoint = true;
 	rewindState.justLoadedQuickCheckpoint = true;
 }
@@ -648,7 +649,7 @@ void CheckpointPlugin::onUnload() {
 void CheckpointPlugin::loadLatestCheckpoint() {
 	if (hasQuickCheckpoint) {
 		log("loading quick checkpoint");
-		loadGameState(quickCheckpoint, quickCheckpointDodge.valid ? &quickCheckpointDodge : nullptr);
+		loadCheckpointState(quickCheckpoint, quickCheckpointDodge.valid ? &quickCheckpointDodge : nullptr);
 		hasQuickCheckpoint = true;
 		rewindState.justLoadedQuickCheckpoint = true;
 		return;
@@ -679,8 +680,21 @@ void CheckpointPlugin::loadCurCheckpoint() {
     // Never apply unmirrored dodge direction/torque to a mirrored checkpoint.
     const DodgeHistoryState* dodge = !mirrored && curCheckpoint < checkpointDodge.size() &&
         checkpointDodge[curCheckpoint].valid ? &checkpointDodge[curCheckpoint] : nullptr;
-    loadGameState(checkpoint, dodge);
+    loadCheckpointState(checkpoint, dodge);
 	rewindState.atCheckpoint = true;
+}
+
+void CheckpointPlugin::loadCheckpointState(const GameState& state, const DodgeHistoryState* dodge) {
+	loadGameState(state, dodge);
+	// This runs once per checkpoint load, not while scrubbing or recording.
+	// Use BakkesMod's built-in field-pad respawn (not the car's boost amount).
+	if (respawnBoostOnCheckpoint && gameWrapper->IsInFreeplay() &&
+		!gameWrapper->IsInCustomTraining() && !gameWrapper->IsInOnlineGame()) {
+		ServerWrapper server = gameWrapper->GetGameEventAsServer();
+		if (server) {
+			server.ResetPickups();
+		}
+	}
 }
 
 void CheckpointPlugin::loadGameState(const GameState& state, const DodgeHistoryState* dodge) {
